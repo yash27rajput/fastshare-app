@@ -159,8 +159,8 @@ class DeviceCapabilityDetector(context: Context) {
 
     private fun readRealProcessorName(): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val soc = Build.SOC_MODEL?.trim().orEmpty()
-            val manuf = Build.SOC_MANUFACTURER?.trim().orEmpty()
+            val soc = Build.SOC_MODEL.trim()
+            val manuf = Build.SOC_MANUFACTURER.trim()
             if (soc.isNotBlank() && !soc.equals("unknown", ignoreCase = true)) {
                 return if (manuf.isNotBlank() && !manuf.equals("unknown", ignoreCase = true) &&
                     !soc.lowercase(Locale.US).startsWith(manuf.lowercase(Locale.US))
