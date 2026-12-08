@@ -1,0 +1,534 @@
+package com.example.network
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.provider.Settings
+import com.example.model.SelectedFileItem
+import java.io.File
+import java.io.FileInputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Locale
+
+data class NetworkConnectivityStatus(
+    val isWifiEnabled: Boolean = false,
+    val isWifiConnected: Boolean = false,
+    val isHotspotActive: Boolean = false,
+    val localIp: String? = null
+) {
+    /** True when either Wi-Fi is connected, Hotspot is active, or a local LAN IP is available. */
+    val isReadyForSharing: Boolean
+        get() = isWifiConnected || isHotspotActive || !localIp.isNullOrBlank()
+
+    /** Show Wi-Fi prompt action only when Wi-Fi is not connected. */
+    val needsWifiPrompt: Boolean
+        get() = !isWifiConnected
+
+    /** Show Hotspot prompt action only when Hotspot is not active. */
+    val needsHotspotPrompt: Boolean
+        get() = !isHotspotActive
+}
+
+object NetworkUtils {
+
+    fun getRealDeviceName(context: Context): String {
+        val globalName = try {
+            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+        } catch (_: Exception) {
+            null
+        }
+        if (!globalName.isNullOrBlank()) {
+            return globalName.trim().take(32)
+        }
+        val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+        val model = Build.MODEL?.trim().orEmpty()
+        val combined = when {
+            model.isBlank() -> "Android Device"
+            manufacturer.isBlank() -> model
+            model.lowercase(Locale.US).startsWith(manufacturer.lowercase(Locale.US)) -> model
+            else -> "${manufacturer.replaceFirstChar { it.titlecase(Locale.US) }} $model"
+        }
+        return combined.take(32)
+    }
+
+    fun getLocalIpv4Address(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val candidates = mutableListOf<Pair<Int, String>>()
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                val name = iface.name.lowercase(Locale.US)
+                // Skip cellular carrier data, VPN tunnels, and dummy interfaces so local Wi-Fi/Hotspot is selected
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("pdp") || name.startsWith("wwan") ||
+                    name.startsWith("tun") || name.startsWith("ppp") ||
+                    name.startsWith("dummy")
+                ) {
+                    continue
+                }
+                val basePriority = when {
+                    name.startsWith("wlan") || name.startsWith("ap") ||
+                        name.startsWith("swlan") || name.startsWith("softap") ||
+                        name.startsWith("tether") -> 0
+                    name.startsWith("p2p") -> 1
+                    name.startsWith("eth") -> 2
+                    name.startsWith("rndis") || name.startsWith("usb") -> 3
+                    else -> 4
+                }
+                for (addr in iface.inetAddresses.toList()) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (!ip.startsWith("169.254.") && !ip.startsWith("127.")) {
+                            val isPrivateLan = addr.isSiteLocalAddress
+                            val priority = if (isPrivateLan) basePriority else basePriority + 10
+                            candidates.add(priority to ip)
+                        }
+                    }
+                }
+            }
+            candidates.minByOrNull { it.first }?.second
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun getAllLocalIpv4Addresses(): Set<String> {
+        return try {
+            val result = mutableSetOf<String>()
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses.toList()) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        addr.hostAddress?.let { result.add(it) }
+                    }
+                }
+            }
+            result
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    fun sanitizeFileName(raw: String?): String {
+        val base = raw
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.replace(Regex("[\\u0000-\\u001F<>:\"|?*]"), "_")
+            ?.trim()
+            .orEmpty()
+        return if (base.isBlank() || base == "." || base == "..") {
+            "received_${System.currentTimeMillis()}.bin"
+        } else {
+            base.take(160)
+        }
+    }
+
+    /**
+     * Ensures [targetFile] resolves strictly inside [baseDir] after canonicalization,
+     * preventing path traversal or symlink escape attacks.
+     */
+    fun ensureFileInsideDir(baseDir: File, targetFile: File): File {
+        val canonicalBase = baseDir.canonicalFile
+        val canonicalTarget = targetFile.canonicalFile
+        val basePath = canonicalBase.path
+        val targetPath = canonicalTarget.path
+        val prefix = if (basePath.endsWith(File.separator)) basePath else "$basePath${File.separator}"
+        if (!targetPath.startsWith(prefix)) {
+            throw SecurityException("Path traversal attempt blocked")
+        }
+        return canonicalTarget
+    }
+
+    /**
+     * Verifies whether [dir] has enough usable space for [requiredBytes] plus a safety margin.
+     */
+    fun hasSufficientStorage(
+        dir: File,
+        requiredBytes: Long,
+        safetyMarginBytes: Long = 16L * 1024L * 1024L
+    ): Boolean {
+        if (requiredBytes <= 0L) return true
+        return try {
+            if (!dir.exists()) dir.mkdirs()
+            val usable = dir.usableSpace
+            if (usable <= 0L) {
+                // Unknown/virtual filesystem in test environment; allow unless clearly insufficient
+                true
+            } else {
+                usable >= requiredBytes + safetyMarginBytes || (requiredBytes < safetyMarginBytes && usable >= requiredBytes)
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun uniqueDestinationFile(dir: File, rawName: String): File {
+        if (!dir.exists()) dir.mkdirs()
+        val clean = sanitizeFileName(rawName)
+        var candidate = ensureFileInsideDir(dir, File(dir, clean))
+        if (!candidate.exists()) return candidate
+        val dotIndex = clean.lastIndexOf('.')
+        val stem = if (dotIndex > 0) clean.substring(0, dotIndex) else clean
+        val ext = if (dotIndex > 0) clean.substring(dotIndex) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = ensureFileInsideDir(dir, File(dir, "${stem}_$counter$ext"))
+            counter++
+        }
+        return candidate
+    }
+
+    fun formatTreeUriDisplayPath(uri: Uri): String {
+        return try {
+            val docId = DocumentsContract.getTreeDocumentId(uri)
+            when {
+                docId.startsWith("primary:") -> {
+                    val rel = docId.removePrefix("primary:").trim('/')
+                    if (rel.isBlank()) "Internal Storage" else "Internal Storage/$rel"
+                }
+                docId.contains(":") -> {
+                    val vol = docId.substringBefore(':')
+                    val rel = docId.substringAfter(':').trim('/')
+                    if (rel.isBlank()) vol else "$vol/$rel"
+                }
+                else -> docId
+            }
+        } catch (_: Exception) {
+            uri.lastPathSegment ?: uri.toString()
+        }
+    }
+
+    /**
+     * Exports received file to the user's selected SAF folder (if configured and writable),
+     * or falls back to Downloads/FastShare via zero-permission MediaStore on Android 10+.
+     * Returns a content:// URI if saved to custom SAF folder, or the local file path otherwise.
+     */
+    fun exportToSaveDestination(
+        context: Context,
+        sourceFile: File,
+        displayName: String,
+        mimeType: String,
+        customTreeUriString: String?
+    ): String {
+        val safeName = sanitizeFileName(displayName)
+        val safeMime = mimeType.ifBlank { "application/octet-stream" }
+
+        if (!customTreeUriString.isNullOrBlank()) {
+            var createdUri: Uri? = null
+            try {
+                val treeUri = Uri.parse(customTreeUriString)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri)
+                )
+                createdUri = DocumentsContract.createDocument(
+                    context.contentResolver,
+                    parentDocUri,
+                    safeMime,
+                    safeName
+                )
+                if (createdUri != null) {
+                    val outStream = context.contentResolver.openOutputStream(createdUri)
+                    if (outStream != null) {
+                        outStream.use { out ->
+                            FileInputStream(sourceFile).use { input ->
+                                input.copyTo(out, bufferSize = 256 * 1024)
+                            }
+                            out.flush()
+                        }
+                        // Delete temporary app-private copy only after confirmed write
+                        sourceFile.delete()
+                        return createdUri.toString()
+                    } else {
+                        try {
+                            DocumentsContract.deleteDocument(context.contentResolver, createdUri)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                createdUri?.let {
+                    try {
+                        DocumentsContract.deleteDocument(context.contentResolver, it)
+                    } catch (_: Exception) {
+                    }
+                }
+                // Fall back to default Downloads/FastShare export
+            }
+        }
+
+        val mediaStoreUri = exportToDownloadsIfSupported(context, sourceFile, safeName, safeMime)
+        if (mediaStoreUri != null) {
+            // Delete temporary app-private copy once safely committed to Downloads/FastShare
+            sourceFile.delete()
+            return mediaStoreUri
+        }
+        return sourceFile.absolutePath
+    }
+
+    private fun exportToDownloadsIfSupported(
+        context: Context,
+        sourceFile: File,
+        displayName: String,
+        mimeType: String
+    ): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val resolver = context.contentResolver
+        var insertedUri: Uri? = null
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, sanitizeFileName(displayName))
+                put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/FastShare"
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+            insertedUri = uri
+            val outStream = resolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Unable to open MediaStore output stream")
+            outStream.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    input.copyTo(out, bufferSize = 256 * 1024)
+                }
+                out.flush()
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri.toString()
+        } catch (_: Exception) {
+            insertedUri?.let {
+                try {
+                    resolver.delete(it, null, null)
+                } catch (_: Exception) {
+                }
+            }
+            null
+        }
+    }
+
+    fun resolveSelectedFile(context: Context, uri: Uri): SelectedFileItem? {
+        return try {
+            val resolver = context.contentResolver
+            var displayName = "file_${System.currentTimeMillis()}"
+            var sizeBytes = 0L
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) {
+                        cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let {
+                            displayName = it
+                        }
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        sizeBytes = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+            if (sizeBytes <= 0L) {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) sizeBytes = afd.length
+                }
+            }
+            if (sizeBytes <= 0L) {
+                // Compute real byte length if provider omitted metadata size
+                resolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(32 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                    }
+                    sizeBytes = total
+                }
+            }
+            val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+            SelectedFileItem(
+                uri = uri,
+                displayName = sanitizeFileName(displayName),
+                sizeBytes = sizeBytes.coerceAtLeast(0L),
+                mimeType = mimeType
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun isValidIpv4(ip: String): Boolean {
+        val parts = ip.trim().split(".")
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            if (part.isEmpty() || part.length > 3 || !part.all(Char::isDigit)) return@all false
+            if (part.length > 1 && part.startsWith('0')) return@all false
+            val num = part.toIntOrNull()
+            num != null && num in 0..255
+        }
+    }
+
+    fun isWifiEnabled(context: Context): Boolean {
+        return try {
+            val wifiManager = context.applicationContext
+                .getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wifiManager?.isWifiEnabled == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isWifiConnected(context: Context): Boolean {
+        try {
+            val cm = context.applicationContext
+                .getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            if (cm != null) {
+                val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+                if (activeCaps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                    return true
+                }
+                @Suppress("DEPRECATION")
+                val networks = cm.allNetworks
+                if (networks.any { net ->
+                        cm.getNetworkCapabilities(net)
+                            ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+                    }
+                ) {
+                    return true
+                }
+            }
+        } catch (_: Exception) {
+            // Fall through to interface check
+        }
+        return hasActiveWifiClientInterface()
+    }
+
+    private fun hasActiveWifiClientInterface(): Boolean {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            interfaces.any { iface ->
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) return@any false
+                val name = iface.name.lowercase(Locale.US)
+                val isClientWifi = name == "wlan0" || name == "eth0"
+                isClientWifi && iface.inetAddresses.toList().any { addr ->
+                    addr is Inet4Address && !addr.isLoopbackAddress &&
+                        addr.hostAddress?.startsWith("169.254.") == false
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isHotspotInterfaceActive(): Boolean {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            interfaces.any { iface ->
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) return@any false
+                val name = iface.name.lowercase(Locale.US)
+                val isApName = name.startsWith("ap") ||
+                    name.startsWith("swlan") ||
+                    name.startsWith("softap") ||
+                    name.startsWith("tether") ||
+                    name == "wlan1" ||
+                    name == "wlan2"
+                isApName && iface.inetAddresses.toList().any { it is Inet4Address && !it.isLoopbackAddress }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isHotspotActive(context: Context): Boolean {
+        if (isHotspotInterfaceActive()) return true
+        return isWifiApEnabledReflective(context)
+    }
+
+    private fun isWifiApEnabledReflective(context: Context): Boolean {
+        val wifiManager = try {
+            context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        } catch (_: Exception) {
+            null
+        } ?: return false
+
+        try {
+            val method = wifiManager.javaClass.getDeclaredMethod("isWifiApEnabled")
+            method.isAccessible = true
+            if ((method.invoke(wifiManager) as? Boolean) == true) return true
+        } catch (_: Exception) {
+        }
+
+        return try {
+            val method = wifiManager.javaClass.getDeclaredMethod("getWifiApState")
+            method.isAccessible = true
+            val state = method.invoke(wifiManager) as? Int
+            // WIFI_AP_STATE_ENABLING = 12, WIFI_AP_STATE_ENABLED = 13
+            state == 12 || state == 13
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getConnectivityStatus(context: Context, cachedLocalIp: String? = getLocalIpv4Address()): NetworkConnectivityStatus {
+        val wifiEnabled = isWifiEnabled(context)
+        val wifiConnected = isWifiConnected(context)
+        val hotspotActive = isHotspotActive(context)
+        return NetworkConnectivityStatus(
+            isWifiEnabled = wifiEnabled,
+            isWifiConnected = wifiConnected,
+            isHotspotActive = hotspotActive,
+            localIp = cachedLocalIp
+        )
+    }
+
+    fun openWifiEnablePanel(context: Context) {
+        val intents = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(Intent(Settings.Panel.ACTION_WIFI))
+            }
+            add(Intent(Settings.ACTION_WIFI_SETTINGS))
+        }
+        launchFirstAvailableIntent(context, intents)
+    }
+
+    fun openHotspotSettings(context: Context) {
+        val intents = listOf(
+            Intent().setClassName(
+                "com.android.settings",
+                "com.android.settings.TetherSettings"
+            ),
+            Intent("android.settings.TETHER_SETTINGS"),
+            Intent(Settings.ACTION_WIRELESS_SETTINGS)
+        )
+        launchFirstAvailableIntent(context, intents)
+    }
+
+    private fun launchFirstAvailableIntent(context: Context, intents: List<Intent>) {
+        for (intent in intents) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {
+                // Try next fallback settings screen
+            }
+        }
+    }
+}

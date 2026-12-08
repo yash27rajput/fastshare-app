@@ -1,0 +1,456 @@
+package com.example.network
+
+import android.content.Context
+import android.util.Log
+import com.example.model.ActiveTransferState
+import com.example.model.SelectedFileItem
+import com.example.model.TransferDirection
+import com.example.model.TransferStatus
+import com.example.optimization.SmartPerformanceEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import kotlin.coroutines.coroutineContext
+
+data class SendFileResult(
+    val status: TransferStatus,
+    val bytesTransferred: Long,
+    val speedBytesPerSec: Long,
+    val errorReason: String? = null,
+    val transferId: String = "",
+    val resumedFromBytes: Long = 0L
+)
+
+class LocalShareClient(
+    private val context: Context,
+    private val performanceEngine: SmartPerformanceEngine,
+    private val isNetworkAvailable: () -> Boolean = { true },
+    private val reconnectWaitMaxMs: Long = DEFAULT_RECONNECT_WAIT_MAX_MS,
+    private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS
+) {
+
+    companion object {
+        private const val TAG = "LocalShareClient"
+        private const val CONNECT_TIMEOUT_MS = 8_000
+        private const val SOCKET_READ_TIMEOUT_MS = 30_000
+        private const val MAX_RETRY_ATTEMPTS = 4
+        const val DEFAULT_RECONNECT_WAIT_MAX_MS = 12_000L
+        const val DEFAULT_RETRY_BASE_DELAY_MS = 1_200L
+
+        private val NON_RETRYABLE_ERRORS = setOf(
+            "INVALID_PIN",
+            "RATE_LIMITED",
+            "REJECTED",
+            "INTEGRITY_MISMATCH",
+            "INVALID_SIZE",
+            "FILE_TOO_LARGE",
+            "INSUFFICIENT_STORAGE",
+            "UNSUPPORTED_PROTOCOL",
+            "MALFORMED_REQUEST",
+            "Cannot read selected file",
+            "Permission denied for selected file"
+        )
+
+        fun buildStableTransferId(name: String, size: Long, ip: String): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            val bytes = md.digest("$name|$size|$ip".toByteArray(StandardCharsets.UTF_8))
+            return bytes.take(10).joinToString("") { "%02x".format(it) }
+        }
+    }
+
+    private val socketLock = Any()
+
+    @Volatile
+    private var activeSocket: Socket? = null
+
+    @Volatile
+    private var cancelledByUser: Boolean = false
+
+    fun cancelActiveSend() {
+        cancelledByUser = true
+        closeActiveSocketLocked()
+    }
+
+    private fun closeActiveSocketLocked() {
+        val sock = synchronized(socketLock) {
+            val current = activeSocket
+            activeSocket = null
+            current
+        }
+        try {
+            sock?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun sendFile(
+        file: SelectedFileItem,
+        targetIp: String,
+        targetPort: Int,
+        targetName: String,
+        pin: String,
+        senderName: String,
+        turboMode: Boolean,
+        maxAttempts: Int = MAX_RETRY_ATTEMPTS,
+        onProgress: (ActiveTransferState) -> Unit
+    ): SendFileResult = withContext(Dispatchers.IO) {
+        // Ensure any previous socket is completely closed before starting a new transfer
+        closeActiveSocketLocked()
+        cancelledByUser = false
+
+        val transferId = buildStableTransferId(file.displayName, file.sizeBytes, targetIp)
+        var lastResult = SendFileResult(
+            status = TransferStatus.FAILED,
+            bytesTransferred = 0L,
+            speedBytesPerSec = 0L,
+            errorReason = "Connection failed",
+            transferId = transferId
+        )
+
+        val effectiveMaxAttempts = maxAttempts.coerceAtLeast(1)
+        for (attempt in 1..effectiveMaxAttempts) {
+            if (cancelledByUser || !coroutineContext.isActive) {
+                return@withContext SendFileResult(
+                    status = TransferStatus.CANCELLED,
+                    bytesTransferred = lastResult.bytesTransferred,
+                    speedBytesPerSec = 0L,
+                    errorReason = "Cancelled",
+                    transferId = transferId
+                )
+            }
+
+            if (attempt > 1 && !isNetworkAvailable()) {
+                val recovered = waitForNetworkRecovery()
+                if (!recovered) {
+                    return@withContext SendFileResult(
+                        status = if (cancelledByUser) TransferStatus.CANCELLED else TransferStatus.FAILED,
+                        bytesTransferred = lastResult.bytesTransferred,
+                        speedBytesPerSec = 0L,
+                        errorReason = if (cancelledByUser) "Cancelled" else "Network disconnected",
+                        transferId = transferId
+                    )
+                }
+            }
+
+            val result = executeAttempt(
+                file = file,
+                transferId = transferId,
+                targetIp = targetIp,
+                targetPort = targetPort,
+                targetName = targetName,
+                pin = pin,
+                senderName = senderName,
+                turboMode = turboMode,
+                onProgress = onProgress
+            )
+            lastResult = result
+
+            val shouldRetry = result.status == TransferStatus.FAILED &&
+                !cancelledByUser &&
+                coroutineContext.isActive &&
+                attempt < effectiveMaxAttempts &&
+                result.errorReason !in NON_RETRYABLE_ERRORS
+
+            if (!shouldRetry) break
+
+            Log.d(TAG, "Transfer id=$transferId attempt $attempt failed (${result.errorReason}); scheduling auto-resume")
+            if (!isNetworkAvailable()) {
+                waitForNetworkRecovery()
+            } else {
+                delay(retryBaseDelayMs * attempt)
+            }
+        }
+
+        lastResult
+    }
+
+    private suspend fun waitForNetworkRecovery(): Boolean {
+        val deadline = System.currentTimeMillis() + reconnectWaitMaxMs
+        while (System.currentTimeMillis() < deadline) {
+            if (cancelledByUser || !coroutineContext.isActive) return false
+            if (isNetworkAvailable()) {
+                // Brief settling delay so routes/sockets stabilize after Wi-Fi reconnect
+                delay(400L)
+                return isNetworkAvailable() && !cancelledByUser
+            }
+            delay(400L)
+        }
+        return isNetworkAvailable() && !cancelledByUser
+    }
+
+    private fun executeAttempt(
+        file: SelectedFileItem,
+        transferId: String,
+        targetIp: String,
+        targetPort: Int,
+        targetName: String,
+        pin: String,
+        senderName: String,
+        turboMode: Boolean,
+        onProgress: (ActiveTransferState) -> Unit
+    ): SendFileResult {
+        val adapter = performanceEngine.createTransferSessionAdapter()
+        val initialPlan = adapter.activePlan
+        val socket = Socket()
+        synchronized(socketLock) {
+            if (cancelledByUser) {
+                try {
+                    socket.close()
+                } catch (_: Exception) {
+                }
+                return SendFileResult(
+                    status = TransferStatus.CANCELLED,
+                    bytesTransferred = 0L,
+                    speedBytesPerSec = 0L,
+                    errorReason = "Cancelled",
+                    transferId = transferId
+                )
+            }
+            activeSocket = socket
+        }
+
+        var sentBytes = 0L
+        var resumeOffset = 0L
+        val startMs = System.currentTimeMillis()
+
+        try {
+            socket.tcpNoDelay = true
+            socket.sendBufferSize = initialPlan.socketBufferBytes
+            socket.connect(InetSocketAddress(targetIp, targetPort), CONNECT_TIMEOUT_MS)
+            socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = BufferedOutputStream(socket.getOutputStream(), initialPlan.socketBufferBytes)
+
+            val meta = JSONObject().apply {
+                put("pin", pin.trim())
+                put("senderName", senderName)
+                put("fileName", file.displayName)
+                put("sizeBytes", file.sizeBytes)
+                put("mimeType", file.mimeType)
+                put("turbo", turboMode)
+                put("transferId", transferId)
+                put("sha256", true)
+            }
+
+            output.write((LocalShareServer.PROTOCOL_HEADER + "\n").toByteArray(StandardCharsets.UTF_8))
+            output.write((meta.toString() + "\n").toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+
+            val response = readAsciiLine(input) ?: return SendFileResult(
+                status = TransferStatus.FAILED,
+                bytesTransferred = 0L,
+                speedBytesPerSec = 0L,
+                errorReason = "No response from peer",
+                transferId = transferId
+            )
+
+            resumeOffset = when {
+                response == "OK" -> 0L
+                response.startsWith("RESUME:") -> {
+                    val parsed = response.removePrefix("RESUME:").trim().toLongOrNull() ?: -1L
+                    if (parsed !in 0L until file.sizeBytes) {
+                        return SendFileResult(
+                            status = TransferStatus.FAILED,
+                            bytesTransferred = 0L,
+                            speedBytesPerSec = 0L,
+                            errorReason = "Invalid resume offset from receiver",
+                            transferId = transferId
+                        )
+                    }
+                    parsed
+                }
+                else -> {
+                    return SendFileResult(
+                        status = if (response == "REJECTED") TransferStatus.CANCELLED else TransferStatus.FAILED,
+                        bytesTransferred = 0L,
+                        speedBytesPerSec = 0L,
+                        errorReason = response,
+                        transferId = transferId
+                    )
+                }
+            }
+
+            val contentStream = try {
+                context.contentResolver.openInputStream(file.uri)
+            } catch (_: SecurityException) {
+                return SendFileResult(
+                    status = TransferStatus.FAILED,
+                    bytesTransferred = 0L,
+                    speedBytesPerSec = 0L,
+                    errorReason = "Permission denied for selected file",
+                    transferId = transferId
+                )
+            } ?: return SendFileResult(
+                status = TransferStatus.FAILED,
+                bytesTransferred = 0L,
+                speedBytesPerSec = 0L,
+                errorReason = "Cannot read selected file",
+                transferId = transferId
+            )
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            val maxBuf = ByteArray(512 * 1024)
+            var lastUiUpdate = 0L
+            sentBytes = resumeOffset
+
+            contentStream.use { stream ->
+                // Hash skipped prefix bytes when resuming so full-file SHA-256 matches receiver
+                var remainingToSkip = resumeOffset
+                while (remainingToSkip > 0L) {
+                    if (cancelledByUser) {
+                        return SendFileResult(
+                            status = TransferStatus.CANCELLED,
+                            bytesTransferred = sentBytes,
+                            speedBytesPerSec = 0L,
+                            errorReason = "Cancelled",
+                            transferId = transferId,
+                            resumedFromBytes = resumeOffset
+                        )
+                    }
+                    val toRead = minOf(maxBuf.size.toLong(), remainingToSkip).toInt()
+                    val count = stream.read(maxBuf, 0, toRead)
+                    if (count <= 0) {
+                        return SendFileResult(
+                            status = TransferStatus.FAILED,
+                            bytesTransferred = 0L,
+                            speedBytesPerSec = 0L,
+                            errorReason = "Selected file changed or could not resume",
+                            transferId = transferId
+                        )
+                    }
+                    digest.update(maxBuf, 0, count)
+                    remainingToSkip -= count
+                }
+
+                while (sentBytes < file.sizeBytes) {
+                    if (cancelledByUser) {
+                        return SendFileResult(
+                            status = TransferStatus.CANCELLED,
+                            bytesTransferred = sentBytes,
+                            speedBytesPerSec = 0L,
+                            errorReason = "Cancelled",
+                            transferId = transferId,
+                            resumedFromBytes = resumeOffset
+                        )
+                    }
+                    val chunkTarget = minOf(
+                        adapter.activeChunkSizeBytes.coerceIn(32 * 1024, maxBuf.size).toLong(),
+                        file.sizeBytes - sentBytes
+                    ).toInt()
+                    val ioStart = System.currentTimeMillis()
+                    val count = stream.read(maxBuf, 0, chunkTarget)
+                    if (count <= 0) {
+                        return SendFileResult(
+                            status = TransferStatus.FAILED,
+                            bytesTransferred = sentBytes,
+                            speedBytesPerSec = 0L,
+                            errorReason = "Selected file ended before the expected size",
+                            transferId = transferId,
+                            resumedFromBytes = resumeOffset
+                        )
+                    }
+                    output.write(maxBuf, 0, count)
+                    digest.update(maxBuf, 0, count)
+                    sentBytes += count
+
+                    adapter.onChunkTransferred(sentBytes - resumeOffset, System.currentTimeMillis() - ioStart)
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiUpdate >= 100L || sentBytes >= file.sizeBytes) {
+                        lastUiUpdate = now
+                        val sec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
+                        val sessionBytes = (sentBytes - resumeOffset).coerceAtLeast(0L)
+                        onProgress(
+                            ActiveTransferState(
+                                fileName = file.displayName,
+                                peerName = targetName,
+                                direction = TransferDirection.SENT,
+                                transferredBytes = sentBytes,
+                                totalBytes = file.sizeBytes.coerceAtLeast(sentBytes),
+                                speedBytesPerSec = (sessionBytes / sec).toLong(),
+                                isTurbo = turboMode,
+                                chunkSizeKb = adapter.activePlan.chunkSizeKb,
+                                integrityLabel = adapter.activePlan.integrityMode,
+                                isResuming = resumeOffset > 0L
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Send SHA-256 integrity trailer and verify receiver ack
+            val hashHex = digest.digest().joinToString("") { "%02x".format(it) }
+            output.write(("SHA256:$hashHex\n").toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+
+            val finalAck = readAsciiLine(input)
+            if (finalAck != "DONE") {
+                return SendFileResult(
+                    status = TransferStatus.FAILED,
+                    bytesTransferred = sentBytes,
+                    speedBytesPerSec = 0L,
+                    errorReason = when (finalAck) {
+                        "INTEGRITY_MISMATCH" -> "INTEGRITY_MISMATCH"
+                        null -> "No final confirmation from receiver"
+                        else -> "Receiver did not confirm completion: $finalAck"
+                    },
+                    transferId = transferId,
+                    resumedFromBytes = resumeOffset
+                )
+            }
+
+            val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+            val effectiveBytes = (sentBytes - resumeOffset).coerceAtLeast(0L)
+            return SendFileResult(
+                status = TransferStatus.DONE,
+                bytesTransferred = sentBytes,
+                speedBytesPerSec = (effectiveBytes / elapsedSec).toLong(),
+                transferId = transferId,
+                resumedFromBytes = resumeOffset
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            return SendFileResult(
+                status = if (cancelledByUser) TransferStatus.CANCELLED else TransferStatus.FAILED,
+                bytesTransferred = sentBytes,
+                speedBytesPerSec = 0L,
+                errorReason = if (cancelledByUser) "Cancelled" else (e.message ?: "Connection failed"),
+                transferId = transferId,
+                resumedFromBytes = resumeOffset
+            )
+        } finally {
+            synchronized(socketLock) {
+                if (activeSocket === socket) activeSocket = null
+            }
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val out = ByteArrayOutputStream()
+        var b = input.read()
+        if (b == -1) return null
+        while (b != -1 && b != '\n'.code) {
+            if (b != '\r'.code) out.write(b)
+            if (out.size() > 2048) break
+            b = input.read()
+        }
+        return out.toString(StandardCharsets.UTF_8.name())
+    }
+}

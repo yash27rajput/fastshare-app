@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Fast Share</string>
+    <string name="cd_settings">Settings</string>
+    <string name="cd_toggle_language">Toggle language</string>
+    <string name="cd_qr_hub">QR code show and scan</string>
+    <string name="cd_device_avatar">Device avatar</string>
+    <string name="cd_wifi_status">Wi-Fi status</string>
+    <string name="cd_receive_ready">Ready to receive files</string>
+    <string name="cd_refresh_pin">Generate new PIN</string>
+    <string name="cd_copy_url">Copy browser upload link</string>
+    <string name="cd_scan_devices">Scan nearby devices</string>
+    <string name="cd_manual_connect">Connect using IP address</string>
+    <string name="cd_remove_file">Remove selected file</string>
+    <string name="cd_clear_history">Clear transfer history</string>
+    <string name="cd_delete_transfer">Delete transfer record</string>
+    <string name="cd_nav_receive">Receive tab</string>
+    <string name="cd_nav_send">Send tab</string>
+    <string name="cd_nav_history">History tab</string>
+    <string name="cd_torch_toggle">Toggle flashlight</string>
+    <string name="cd_pick_qr_image">Scan QR from image</string>
+    <string name="cd_choose_save_folder">Choose save folder</string>
+</resources>

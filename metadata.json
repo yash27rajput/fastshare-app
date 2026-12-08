@@ -1,0 +1,6 @@
+{
+  "name": "Fast Share",
+  "description": "High-speed local Wi-Fi file sharing app with Gujarati and English support, QR pairing, NSD discovery, custom save folder, HTTP & TCP transfers, and Material 3 design.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,67 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+
+@Database(
+    entities = [TransferHistoryEntity::class, TransferSessionEntity::class],
+    version = 2,
+    exportSchema = false
+)
+abstract class FastShareDatabase : RoomDatabase() {
+    abstract fun transferHistoryDao(): TransferHistoryDao
+    abstract fun transferSessionDao(): TransferSessionDao
+
+    companion object {
+        @Volatile
+        private var instance: FastShareDatabase? = null
+
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE transfer_history ADD COLUMN transferKey TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_transfer_history_transferKey` ON `transfer_history` (`transferKey`)"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `transfer_sessions` (
+                        `transferId` TEXT NOT NULL,
+                        `fileName` TEXT NOT NULL,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `bytesTransferred` INTEGER NOT NULL,
+                        `prefixBytes` INTEGER NOT NULL,
+                        `prefixSha256` TEXT NOT NULL,
+                        `partialFilePath` TEXT NOT NULL,
+                        `peerIp` TEXT NOT NULL,
+                        `peerName` TEXT NOT NULL,
+                        `direction` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`transferId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        fun getInstance(context: Context): FastShareDatabase {
+            return instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    FastShareDatabase::class.java,
+                    "fast_share_history.db"
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigrationOnDowngrade(true)
+                    .build()
+                    .also { instance = it }
+            }
+        }
+    }
+}
