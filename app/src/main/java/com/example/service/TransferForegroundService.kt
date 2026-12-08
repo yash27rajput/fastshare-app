@@ -215,11 +215,7 @@ class TransferForegroundService : Service() {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val immutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PendingIntent.FLAG_IMMUTABLE
-        } else {
-            0
-        }
+        val immutableFlag = PendingIntent.FLAG_IMMUTABLE
         val contentPendingIntent = PendingIntent.getActivity(
             this,
             0,

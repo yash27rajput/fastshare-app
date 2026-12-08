@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
 
 plugins {
   alias(libs.plugins.android.application)
@@ -67,11 +68,30 @@ android {
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
+      val robolectricSdkDir: String? =
+        providers.environmentVariable("ROBOLECTRIC_DEPENDENCY_DIR").orNull?.takeIf { it.isNotBlank() }
+          ?: listOfNotNull(
+            providers.systemProperty("user.home").orNull,
+            providers.environmentVariable("HOME").orNull
+          ).distinct()
+            .map { home ->
+              File(
+                home,
+                ".m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7"
+              )
+            }
+            .firstOrNull { dir ->
+              File(dir, "android-all-instrumented-16-robolectric-13921718-i7.jar").isFile
+            }
+            ?.absolutePath
       all { test ->
-        val localSdkDir = file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
-        if (localSdkDir.exists()) {
+        test.jvmArgs("-Xmx2g")
+        if (robolectricSdkDir != null) {
           test.systemProperty("robolectric.offline", "true")
-          test.systemProperty("robolectric.dependency.dir", localSdkDir.absolutePath)
+          test.systemProperty("robolectric.dependency.dir", robolectricSdkDir)
+        } else {
+          test.systemProperty("robolectric.dependency.repo.url", "https://repo1.maven.org/maven2")
+          test.systemProperty("robolectric.dependency.repo.id", "central")
         }
       }
     }

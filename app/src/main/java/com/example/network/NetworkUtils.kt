@@ -40,9 +40,13 @@ data class NetworkConnectivityStatus(
 object NetworkUtils {
 
     fun getRealDeviceName(context: Context): String {
-        val globalName = try {
-            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
-        } catch (_: Exception) {
+        val globalName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+            try {
+                Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+            } catch (_: Exception) {
+                null
+            }
+        } else {
             null
         }
         if (!globalName.isNullOrBlank()) {

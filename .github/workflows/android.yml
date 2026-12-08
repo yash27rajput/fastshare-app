@@ -16,36 +16,91 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ROBOLECTRIC_SDK_VERSION: "16-robolectric-13921718-i7"
+
 jobs:
   build-and-test:
-    name: Unit Tests & Debug APK
+    name: Unit Tests (JDK 21) & Debug APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java 21 (Required for Robolectric 4.16.1 + Android API 36)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-          cache: gradle
+          java-version: '21'
+
+      - name: Setup Gradle & Dependency Caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Required Android SDK Packages
+      - name: Install Required Android SDK Packages (API 36)
         run: |
-          yes | sdkmanager --licenses || true
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager --install \
-            "platforms;android-36" \
-            "platforms;android-36.1" \
-            "build-tools;36.0.0" \
-            "platform-tools" || sdkmanager --install \
             "platforms;android-36" \
             "build-tools;36.0.0" \
             "platform-tools"
+          sdkmanager --install "platforms;android-36.1" || true
+
+      - name: Cache Robolectric Android 16 Instrumented SDK
+        id: cache-robolectric
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented/${{ env.ROBOLECTRIC_SDK_VERSION }}
+          key: robolectric-sdk-${{ env.ROBOLECTRIC_SDK_VERSION }}-v1
+
+      - name: Pre-fetch Robolectric Android 16 SDK (HTTP 429 Resilient)
+        run: |
+          ROBO_DIR="$HOME/.m2/repository/org/robolectric/android-all-instrumented/${ROBOLECTRIC_SDK_VERSION}"
+          ROBO_JAR="${ROBO_DIR}/android-all-instrumented-${ROBOLECTRIC_SDK_VERSION}.jar"
+          ROBO_POM="${ROBO_DIR}/android-all-instrumented-${ROBOLECTRIC_SDK_VERSION}.pom"
+          mkdir -p "$ROBO_DIR"
+
+          download_with_retry() {
+            local rel_path="$1"
+            local dest="$2"
+            local mirrors=(
+              "https://maven-central.storage-download.googleapis.com/maven2/${rel_path}"
+              "https://repo1.maven.org/maven2/${rel_path}"
+            )
+            for url in "${mirrors[@]}"; do
+              echo "Fetching ${url}..."
+              if curl --fail --silent --show-error --location \
+                --retry 6 --retry-all-errors --retry-delay 10 --max-time 300 \
+                -o "${dest}.tmp" "$url"; then
+                mv "${dest}.tmp" "$dest"
+                return 0
+              fi
+              rm -f "${dest}.tmp"
+              echo "Mirror failed (${url}), trying next mirror..."
+            done
+            return 1
+          }
+
+          if [ ! -f "$ROBO_JAR" ] || ! jar tf "$ROBO_JAR" >/dev/null 2>&1; then
+            rm -f "$ROBO_JAR"
+            download_with_retry \
+              "org/robolectric/android-all-instrumented/${ROBOLECTRIC_SDK_VERSION}/android-all-instrumented-${ROBOLECTRIC_SDK_VERSION}.jar" \
+              "$ROBO_JAR"
+            jar tf "$ROBO_JAR" >/dev/null
+          fi
+
+          if [ ! -f "$ROBO_POM" ]; then
+            download_with_retry \
+              "org/robolectric/android-all-instrumented/${ROBOLECTRIC_SDK_VERSION}/android-all-instrumented-${ROBOLECTRIC_SDK_VERSION}.pom" \
+              "$ROBO_POM" || true
+          fi
+
+          echo "ROBOLECTRIC_DEPENDENCY_DIR=${ROBO_DIR}" >> "$GITHUB_ENV"
 
       - name: Ensure Debug Keystore Exists
         run: |
@@ -64,11 +119,35 @@ jobs:
       - name: Make Gradle Wrapper Executable
         run: chmod +x gradlew
 
-      - name: Run Automated JVM & Robolectric Unit Tests
+      - name: Resolve Dependencies & Run Automated Unit Tests (with HTTP 429 Retry)
         run: |
-          ./gradlew :app:testDebugUnitTest \
-            --no-daemon \
-            --stacktrace
+          run_gradle_resilient() {
+            local max_attempts=3
+            local attempt=1
+            while [ "$attempt" -le "$max_attempts" ]; do
+              local log_file
+              log_file="$(mktemp)"
+              set +e
+              ./gradlew "$@" --no-daemon --stacktrace 2>&1 | tee "$log_file"
+              local exit_code=${PIPESTATUS[0]}
+              set -e
+              if [ "$exit_code" -eq 0 ]; then
+                rm -f "$log_file"
+                return 0
+              fi
+              if grep -qiE "429|Too Many Requests|Connection reset|Read timed out|Could not resolve" "$log_file" && [ "$attempt" -lt "$max_attempts" ]; then
+                echo "Transient Maven/network error detected (attempt ${attempt}/${max_attempts}); retrying in $((attempt * 15))s..."
+                rm -f "$log_file"
+                sleep $((attempt * 15))
+                attempt=$((attempt + 1))
+              else
+                rm -f "$log_file"
+                return "$exit_code"
+              fi
+            done
+          }
+
+          run_gradle_resilient :app:testDebugUnitTest
 
       - name: Build Debug APK
         run: |
@@ -76,12 +155,20 @@ jobs:
             --no-daemon \
             --stacktrace
 
+      - name: Verify Generated Debug APK
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK_PATH"
+          ls -lh "$APK_PATH"
+
       - name: Upload Unit Test Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: FastShare-Unit-Test-Report
-          path: app/build/reports/tests/testDebugUnitTest/
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
           if-no-files-found: warn
           retention-days: 14
 

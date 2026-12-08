@@ -1,6 +1,7 @@
 package com.example.network
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -20,6 +21,7 @@ object AndroidPermissionHelper {
         return sdkInt >= Build.VERSION_CODES.TIRAMISU
     }
 
+    @SuppressLint("InlinedApi")
     fun hasNotificationPermission(
         context: Context,
         sdkInt: Int = Build.VERSION.SDK_INT
@@ -42,12 +44,13 @@ object AndroidPermissionHelper {
         return sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
     }
 
-    fun requiresLegacyStoragePermission(sdkInt: Int = Build.VERSION.SDK_INT): Boolean {
+    fun requiresLegacyStoragePermission(@Suppress("UNUSED_PARAMETER") sdkInt: Int = Build.VERSION.SDK_INT): Boolean {
         // Fast Share uses SAF + Photo Picker + MediaStore/app-private storage across API 24-36;
         // broad READ/WRITE_EXTERNAL_STORAGE is never requested.
         return false
     }
 
+    @SuppressLint("InlinedApi")
     fun runtimePermissionsForStartup(sdkInt: Int = Build.VERSION.SDK_INT): List<String> {
         return if (requiresNotificationRuntimePermission(sdkInt)) {
             listOf(Manifest.permission.POST_NOTIFICATIONS)
