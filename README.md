@@ -7,7 +7,7 @@ Fast Share is a local-network Android file-sharing application built with Kotlin
 ## Project Details
 - **Application Module:** `app`
 - **Namespace:** `com.example`
-- **Application ID:** `com.yash.win7shell` *(preserved unchanged for in-place update compatibility)*
+- **Application ID:** `com.aistudio.fastshare.kxvqzm`
 - **Minimum SDK:** API 24 (Android 7.0)
 - **Compile SDK:** API 36 (`minorApiLevel = 1`)
 - **Target SDK:** API 36 (Android 16)
