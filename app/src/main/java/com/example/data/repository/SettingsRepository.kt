@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppLanguage
@@ -12,7 +13,9 @@ import com.example.model.ThemeMode
 import com.example.model.UserSettings
 import com.example.network.NetworkUtils
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
 private val Context.fastShareDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "fast_share_settings"
@@ -35,7 +38,15 @@ class SettingsRepository(private val context: Context) {
 
     fun getDefaultDeviceName(): String = defaultDeviceName
 
-    val settingsFlow: Flow<UserSettings> = context.fastShareDataStore.data.map { prefs ->
+    val settingsFlow: Flow<UserSettings> = context.fastShareDataStore.data
+        .catch { exception ->
+            if (exception is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .map { prefs ->
         val langCode = prefs[Keys.LANGUAGE] ?: AppLanguage.GUJARATI.code
         val language = if (langCode == AppLanguage.ENGLISH.code) {
             AppLanguage.ENGLISH

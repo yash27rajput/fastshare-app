@@ -4,8 +4,6 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.model.FormatUtils
 import com.example.network.NetworkConnectivityStatus
-import com.example.network.ParsedQrResult
-import com.example.network.QrCodeUtils
 import com.example.optimization.DeviceCapabilityDetector
 import com.example.optimization.SmartPerformanceEngine
 import org.junit.Assert.assertEquals
@@ -27,25 +25,6 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `qr payload round trip preserves device name and pin`() {
-        val payload = QrCodeUtils.buildAppQrPayload(
-            ip = "192.168.1.42",
-            tcpPort = 9090,
-            httpPort = 8080,
-            pin = "4829",
-            deviceName = "OnePlus 12+"
-        )
-        val parsed = QrCodeUtils.parseQrPayload(payload)
-        assertTrue(parsed is ParsedQrResult.FastSharePeer)
-        val peer = parsed as ParsedQrResult.FastSharePeer
-        assertEquals("192.168.1.42", peer.device.ipAddress)
-        assertEquals(9090, peer.device.tcpPort)
-        assertEquals(8080, peer.device.httpPort)
-        assertEquals("4829", peer.pin)
-        assertEquals("OnePlus 12+", peer.device.name)
-    }
-
-    @Test
     fun `smart performance engine defaults to auto optimization on with sha256 and resume`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val engine = SmartPerformanceEngine(DeviceCapabilityDetector(context))
@@ -61,19 +40,11 @@ class ExampleRobolectricTest {
         assertEquals("0 B", FormatUtils.formatFileSize(0L))
         assertEquals("1.0 MB", FormatUtils.formatFileSize(1024L * 1024L))
         assertEquals("10.0 MB/s", FormatUtils.formatSpeed(10L * 1024L * 1024L))
-    }
-
-    @Test
-    fun `web qr payload never exposes pin in http url query parameters`() {
-        val url = QrCodeUtils.buildWebQrPayload("192.168.1.55", 8080, "7391")
-        assertEquals("http://192.168.1.55:8080", url)
-        assertFalse(url.contains("pin="))
-        val parsed = QrCodeUtils.parseQrPayload("http://192.168.1.55:8080/?pin=7391")
-        assertTrue(parsed is ParsedQrResult.FastSharePeer)
-        val peer = parsed as ParsedQrResult.FastSharePeer
-        assertEquals("192.168.1.55", peer.device.ipAddress)
-        assertEquals(8080, peer.device.httpPort)
-        assertEquals(null, peer.pin)
+        assertEquals("600.0 MB/min", FormatUtils.formatSpeedPerMinute(10L * 1024L * 1024L))
+        assertEquals("1.17 GB/min", FormatUtils.formatSpeedPerMinute(20L * 1024L * 1024L))
+        assertEquals("2m 15s left", FormatUtils.formatEta(135L, "left"))
+        assertEquals("42s બાકી", FormatUtils.formatEta(42L, "બાકી"))
+        assertEquals("1h 05m left", FormatUtils.formatEta(3900L, "left"))
     }
 
     @Test
@@ -136,6 +107,7 @@ class ExampleRobolectricTest {
             isTurbo = true
         )
         assertEquals(0.5f, state.progress, 0.0001f)
+        assertEquals(103L, state.remainingSeconds)
     }
 }
 

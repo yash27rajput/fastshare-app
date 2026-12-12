@@ -13,11 +13,5 @@
 -keep class com.example.service.** { *; }
 -keep class kotlinx.coroutines.** { *; }
 
-# Keep ZXing QR encoder/decoder
--keep class com.google.zxing.** { *; }
-
-# Keep CameraX classes
--keep class androidx.camera.** { *; }
-
 -dontwarn java.lang.invoke.StringConcatFactory
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement

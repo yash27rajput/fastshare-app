@@ -54,6 +54,7 @@ class TransferForegroundService : Service() {
         private const val WAKELOCK_TIMEOUT_MS = 10 * 60_000L
 
         private val cancelHandlerRef = AtomicReference<(() -> Unit)?>(null)
+        private val shouldRun = java.util.concurrent.atomic.AtomicBoolean(false)
 
         @Volatile
         private var isServiceRunning: Boolean = false
@@ -63,6 +64,7 @@ class TransferForegroundService : Service() {
         }
 
         fun startOrUpdate(context: Context, state: ActiveTransferState) {
+            shouldRun.set(true)
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, TransferForegroundService::class.java).apply {
                 action = ACTION_UPDATE_PROGRESS
@@ -74,7 +76,7 @@ class TransferForegroundService : Service() {
                 putExtra(EXTRA_SPEED_BPS, state.speedBytesPerSec)
             }
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isServiceRunning) {
                     ContextCompat.startForegroundService(appCtx, intent)
                 } else {
                     appCtx.startService(intent)
@@ -85,6 +87,7 @@ class TransferForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            shouldRun.set(false)
             if (!isServiceRunning) return
             val appCtx = context.applicationContext
             try {
@@ -119,6 +122,7 @@ class TransferForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_CANCEL_REQUESTED -> {
+                shouldRun.set(false)
                 cancelHandlerRef.get()?.invoke()
                 stopAndRelease()
                 return START_NOT_STICKY
@@ -131,7 +135,6 @@ class TransferForegroundService : Service() {
                 val total = intent.getLongExtra(EXTRA_TOTAL_BYTES, 0L).coerceAtLeast(0L)
                 val speed = intent.getLongExtra(EXTRA_SPEED_BPS, 0L).coerceAtLeast(0L)
 
-                acquireOrRefreshWakeLock()
                 val notification = buildNotification(
                     fileName = fileName,
                     peerName = peerName,
@@ -156,6 +159,13 @@ class TransferForegroundService : Service() {
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed posting foreground transfer notification: ${e.javaClass.simpleName}")
                 }
+
+                // If transfer finished before onStartCommand ran (fast small-file race), stop cleanly now
+                if (!shouldRun.get()) {
+                    stopAndRelease()
+                    return START_NOT_STICKY
+                }
+                acquireOrRefreshWakeLock()
             }
             else -> {
                 if (!isServiceRunning) {
@@ -164,6 +174,12 @@ class TransferForegroundService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ (API 35+) dataSync FGS timeout safeguard to prevent system crash
+        shouldRun.set(false)
+        stopAndRelease()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -249,11 +265,17 @@ class TransferForegroundService : Service() {
             if (speedBytesPerSec > 0L) {
                 append(" • ")
                 append(FormatUtils.formatSpeed(speedBytesPerSec))
+                val remainingBytes = (totalBytes - transferredBytes).coerceAtLeast(0L)
+                if (totalBytes > 0L && remainingBytes > 0L) {
+                    val etaSec = ((remainingBytes + speedBytesPerSec - 1L) / speedBytesPerSec).coerceAtLeast(1L)
+                    append(" • ")
+                    append(FormatUtils.formatEta(etaSec, "left"))
+                }
             }
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_fast_share)
             .setContentTitle("$titlePrefix $fileName")
             .setContentText(details)
             .setOngoing(true)

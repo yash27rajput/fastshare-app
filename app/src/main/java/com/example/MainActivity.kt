@@ -14,11 +14,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -52,6 +58,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -69,8 +76,6 @@ import com.example.ui.components.ConnectivityPromptDialog
 import com.example.ui.components.FloatingCurvedNavDock
 import com.example.ui.components.ManualConnectDialog
 import com.example.ui.components.PinEntryDialog
-import com.example.ui.components.QrCodeHubDialog
-import com.example.ui.components.QrFloatingActionButton
 import com.example.ui.components.SettingsModalDialog
 import com.example.ui.components.FastShareNavigationRail
 import com.example.ui.components.FastShareTopBar
@@ -117,8 +122,6 @@ fun FastShareApp(
     val transferHistory by viewModel.transferHistory.collectAsStateWithLifecycle()
     val historyFilter by viewModel.historyFilter.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettingsDialog.collectAsStateWithLifecycle()
-    val showQrHub by viewModel.showQrHubDialog.collectAsStateWithLifecycle()
-    val showQrHubWebMode by viewModel.showQrHubWebMode.collectAsStateWithLifecycle()
     val showManualConnect by viewModel.showManualConnectDialog.collectAsStateWithLifecycle()
     val pinPromptDevice by viewModel.pinPromptDevice.collectAsStateWithLifecycle()
     val showClearHistory by viewModel.showClearHistoryDialog.collectAsStateWithLifecycle()
@@ -242,12 +245,6 @@ fun FastShareApp(
                         onOpenSettings = viewModel::openSettings
                     )
                 },
-                floatingActionButton = {
-                    QrFloatingActionButton(
-                        strings = strings,
-                        onClick = { viewModel.openQrHub(preferWebMode = false) }
-                    )
-                },
                 bottomBar = {
                     if (!isWideScreen) {
                         FloatingCurvedNavDock(
@@ -268,7 +265,9 @@ fun FastShareApp(
                             selectedTab = selectedTab,
                             strings = strings,
                             onSelectTab = viewModel::selectTab,
-                            modifier = Modifier.fillMaxHeight()
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .navigationBarsPadding()
                         )
                     }
 
@@ -283,15 +282,34 @@ fun FastShareApp(
                                 .fillMaxWidth()
                                 .widthIn(max = if (isExpandedTablet) 1080.dp else 640.dp)
                                 .verticalScroll(rememberScrollState())
+                                .then(if (isWideScreen) Modifier.navigationBarsPadding() else Modifier)
                                 .padding(
                                     horizontal = if (isWideScreen) 24.dp else 16.dp,
                                     vertical = 8.dp
                                 )
                         ) {
-                            Crossfade(
+                            AnimatedContent(
                                 targetState = selectedTab,
-                                animationSpec = tween(220),
-                                label = "tabCrossfade"
+                                transitionSpec = {
+                                    val movingForward = targetState.ordinal >= initialState.ordinal
+                                    val enterOffset: (Int) -> Int = { width ->
+                                        if (movingForward) (width * 0.08f).toInt() else -(width * 0.08f).toInt()
+                                    }
+                                    val exitOffset: (Int) -> Int = { width ->
+                                        if (movingForward) -(width * 0.06f).toInt() else (width * 0.06f).toInt()
+                                    }
+                                    (fadeIn(tween(240, easing = FastOutSlowInEasing)) +
+                                        slideInHorizontally(
+                                            animationSpec = tween(260, easing = FastOutSlowInEasing),
+                                            initialOffsetX = enterOffset
+                                        )) togetherWith
+                                        (fadeOut(tween(180, easing = FastOutSlowInEasing)) +
+                                            slideOutHorizontally(
+                                                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                                targetOffsetX = exitOffset
+                                            ))
+                                },
+                                label = "tabSlideTransition"
                             ) { tab ->
                                 when (tab) {
                                     ShareTab.RECEIVE -> ReceiveTabContent(
@@ -313,7 +331,6 @@ fun FastShareApp(
                                             copyToClipboard(context, url)
                                             viewModel.showMessage(strings.linkCopied)
                                         },
-                                        onShowWebQr = { viewModel.openQrHub(preferWebMode = true) },
                                         onRespondIncoming = viewModel::respondToIncomingRequest,
                                         onCancelTransfer = viewModel::cancelActiveTransfer,
                                         onEnableWifi = { NetworkUtils.openWifiEnablePanel(context) },
@@ -352,7 +369,6 @@ fun FastShareApp(
                                             copyToClipboard(context, url)
                                             viewModel.showMessage(strings.linkCopied)
                                         },
-                                        onShowWebQr = { viewModel.openQrHub(preferWebMode = true) },
                                         onToggleServer = viewModel::toggleReceiving,
                                         onCancelTransfer = viewModel::cancelActiveTransfer
                                     )
@@ -374,7 +390,7 @@ fun FastShareApp(
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.height(84.dp))
+                            Spacer(modifier = Modifier.height(24.dp))
                         }
                     }
                 }
@@ -387,27 +403,6 @@ fun FastShareApp(
                     onResetSaveFolder = viewModel::resetSaveFolderToDefault,
                     onDismiss = viewModel::closeSettings,
                     onSave = viewModel::saveSettings
-                )
-            }
-
-            if (showQrHub) {
-                QrCodeHubDialog(
-                    strings = strings,
-                    deviceName = settings.deviceName,
-                    localIp = localIp,
-                    tcpPort = tcpPort,
-                    httpPort = httpPort,
-                    sessionPin = sessionPin,
-                    initialScanTab = selectedTab == ShareTab.SEND && !showQrHubWebMode,
-                    initialBrowserMode = showQrHubWebMode,
-                    onRegeneratePin = viewModel::regeneratePin,
-                    onCopyPayload = { payload ->
-                        copyToClipboard(context, payload)
-                        viewModel.showMessage(strings.linkCopied)
-                    },
-                    onQrScanned = viewModel::onQrCodeScanned,
-                    onPickQrImage = viewModel::decodeQrFromPickedImage,
-                    onDismiss = viewModel::closeQrHub
                 )
             }
 
@@ -470,7 +465,7 @@ private fun openReceivedFile(context: Context, entry: TransferHistoryEntity): Bo
     val location = entry.localFilePath ?: return false
     return try {
         val uri = if (location.startsWith("content://")) {
-            Uri.parse(location)
+            location.toUri()
         } else {
             val file = File(location)
             if (!file.exists()) return false
@@ -493,7 +488,10 @@ private fun openReceivedFile(context: Context, entry: TransferHistoryEntity): Bo
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(Intent.createChooser(intent, entry.fileName))
+        val chooser = Intent.createChooser(intent, entry.fileName).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(chooser)
         true
     } catch (_: Exception) {
         false

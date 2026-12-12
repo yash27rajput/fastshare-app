@@ -260,10 +260,14 @@ function uploadOne(file, idx, total){
       if(e.lengthComputable){
         const pct=Math.round((e.loaded/e.total)*100);
         const sec=Math.max((Date.now()-start)/1000,0.1);
-        const spd=fmtSize(e.loaded/sec)+'/s';
+        const bps=e.loaded/sec;
+        const spd=fmtSize(bps)+'/s';
+        const spm=fmtSize(bps*60)+'/min';
+        const remSec=bps>0?Math.ceil(Math.max(0,e.total-e.loaded)/bps):0;
+        const eta=remSec>=60?(Math.floor(remSec/60)+'m '+String(remSec%60).padStart(2,'0')+'s'):(remSec+'s');
         document.getElementById('progFill').style.width=pct+'%';
         document.getElementById('uploadStatus').textContent=
-          T[lang].uploading+' ('+(idx+1)+'/'+total+'): '+file.name+' • '+pct+'% • '+spd;
+          T[lang].uploading+' ('+(idx+1)+'/'+total+'): '+file.name+' • '+pct+'% • '+spd+' ('+spm+') • '+eta;
       }
     };
     xhr.onload=()=>{

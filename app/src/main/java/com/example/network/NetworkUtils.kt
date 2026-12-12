@@ -11,6 +11,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import androidx.core.net.toUri
 import com.example.model.SelectedFileItem
 import java.io.File
 import java.io.FileInputStream
@@ -81,7 +82,8 @@ object NetworkUtils {
                 val basePriority = when {
                     name.startsWith("wlan") || name.startsWith("ap") ||
                         name.startsWith("swlan") || name.startsWith("softap") ||
-                        name.startsWith("tether") -> 0
+                        name.startsWith("tether") || name.startsWith("wifi-ap") ||
+                        name.startsWith("br") -> 0
                     name.startsWith("p2p") -> 1
                     name.startsWith("eth") -> 2
                     name.startsWith("rndis") || name.startsWith("usb") -> 3
@@ -229,7 +231,7 @@ object NetworkUtils {
         if (!customTreeUriString.isNullOrBlank()) {
             var createdUri: Uri? = null
             try {
-                val treeUri = Uri.parse(customTreeUriString)
+                val treeUri = customTreeUriString.toUri()
                 val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
                     treeUri,
                     DocumentsContract.getTreeDocumentId(treeUri)
@@ -451,6 +453,8 @@ object NetworkUtils {
                     name.startsWith("swlan") ||
                     name.startsWith("softap") ||
                     name.startsWith("tether") ||
+                    name.startsWith("wifi-ap") ||
+                    name.startsWith("br") ||
                     name == "wlan1" ||
                     name == "wlan2"
                 isApName && iface.inetAddresses.toList().any { it is Inet4Address && !it.isLoopbackAddress }

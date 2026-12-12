@@ -204,6 +204,25 @@ class FastShareWebSecurityTest {
         assertEquals(401, replayConn.responseCode)
         replayConn.disconnect()
 
+        // 5b. Browser-style Range: bytes=0- download (206) reaching 100% also records history
+        val rangeTicketConn = (URL("http://127.0.0.1:$httpPort/api/download-ticket").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $bearerToken")
+            setRequestProperty("Content-Type", "application/json")
+            outputStream.use { it.write("""{"id":"$fileId"}""".toByteArray(StandardCharsets.UTF_8)) }
+        }
+        assertEquals(200, rangeTicketConn.responseCode)
+        val rangeTicket = JSONObject(rangeTicketConn.inputStream.bufferedReader().readText()).getString("ticket")
+        rangeTicketConn.disconnect()
+
+        val rangeDlConn = (URL("http://127.0.0.1:$httpPort/download?id=$fileId&ticket=$rangeTicket").openConnection() as HttpURLConnection).apply {
+            setRequestProperty("Range", "bytes=0-")
+        }
+        assertEquals(206, rangeDlConn.responseCode)
+        assertArrayEquals(sharedFile.readBytes(), rangeDlConn.inputStream.readBytes())
+        rangeDlConn.disconnect()
+
         // 6. Upload with traversal filename is sanitized safely inside ReceivedFiles
         val uploadBytes = "Web uploaded file payload".toByteArray(StandardCharsets.UTF_8)
         val uploadConn = (URL("http://127.0.0.1:$httpPort/upload").openConnection() as HttpURLConnection).apply {
@@ -219,6 +238,16 @@ class FastShareWebSecurityTest {
         val uploadJson = JSONObject(uploadConn.inputStream.bufferedReader().readText())
         assertEquals("evil_traversal.txt", uploadJson.getString("saved"))
         uploadConn.disconnect()
+
+        // Verify completed transfer history captured both downloads (200 & 206) and upload
+        assertTrue(
+            "Expected history to record completed web download",
+            completed.any { it.fileName == "shared_photo.bin" && it.direction == "SENT" }
+        )
+        assertTrue(
+            "Expected history to record completed web upload",
+            completed.any { it.fileName == "evil_traversal.txt" && it.direction == "RECEIVED" }
+        )
 
         // 7. Oversized web upload returns 413 Payload Too Large
         val oversizedConn = (URL("http://127.0.0.1:$httpPort/upload").openConnection() as HttpURLConnection).apply {

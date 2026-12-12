@@ -228,7 +228,7 @@ fun LaunchSplashOverlay(
 
                 // App logo matching the cold-start drawable size (112dp) for seamless handoff
                 Image(
-                    painter = painterResource(id = R.drawable.fast_share_logo_fg),
+                    painter = painterResource(id = R.drawable.fast_share_logo),
                     contentDescription = appTitle,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier

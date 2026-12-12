@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -27,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,9 +55,7 @@ import com.example.model.IncomingTransferRequest
 import com.example.model.UserSettings
 import com.example.network.NetworkConnectivityStatus
 import com.example.ui.components.ActiveTransferBanner
-import com.example.ui.components.DeviceIdentityCard
 import com.example.ui.components.FastShareCard
-import com.example.ui.components.SectionLabel
 import com.example.ui.components.TwoWayWebShareCard
 import com.example.ui.theme.FastShareIcons
 import com.example.ui.theme.LocalFastShareColors
@@ -80,7 +78,6 @@ fun ReceiveTabContent(
     onToggleReceiving: () -> Unit,
     onRegeneratePin: () -> Unit,
     onCopyWebUrl: (String) -> Unit,
-    onShowWebQr: () -> Unit,
     onRespondIncoming: (String, Boolean) -> Unit,
     onCancelTransfer: () -> Unit,
     onEnableWifi: () -> Unit,
@@ -89,28 +86,11 @@ fun ReceiveTabContent(
 ) {
     val fastShareColors = LocalFastShareColors.current
 
-    val visibilityText = when {
-        localIp != null -> "${strings.visibleTemporarily} • $localIp"
-        connectivityStatus.isHotspotActive -> strings.hotspotActiveNotice
-        else -> strings.wifiNotConnectedNotice
-    }
-
-    val identityAndOfflinePane: @Composable () -> Unit = {
+    val alertsBlock: @Composable () -> Unit = {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            SectionLabel(text = strings.appearSection)
-
-            DeviceIdentityCard(
-                deviceName = settings.deviceName,
-                subtitle = visibilityText,
-                icon = FastShareIcons.Smartphone,
-                iconDescription = stringResource(R.string.cd_device_avatar),
-                turboEnabled = settings.turboMode,
-                modifier = Modifier.testTag("receive_identity_card")
-            )
-
             AnimatedVisibility(visible = !connectivityStatus.isReadyForSharing) {
                 OfflineConnectivityCard(
                     connectivityStatus = connectivityStatus,
@@ -120,24 +100,6 @@ fun ReceiveTabContent(
                 )
             }
 
-            SectionLabel(text = strings.sharingWithYou)
-
-            ReadyToReceiveRadarCard(
-                strings = strings,
-                sessionPin = sessionPin,
-                tcpPort = tcpPort,
-                isReceivingActive = isReceivingActive,
-                onToggleReceiving = onToggleReceiving,
-                onRegeneratePin = onRegeneratePin
-            )
-        }
-    }
-
-    val webAndTransfersPane: @Composable () -> Unit = {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
             AnimatedVisibility(visible = pendingRequest != null) {
                 pendingRequest?.let { req ->
                     IncomingRequestCard(
@@ -158,63 +120,79 @@ fun ReceiveTabContent(
                     )
                 }
             }
+        }
+    }
 
-            if (localIp != null) {
-                TwoWayWebShareCard(
-                    strings = strings,
-                    localIp = localIp,
-                    httpPort = httpPort,
-                    sessionPin = sessionPin,
-                    isServerActive = isReceivingActive,
-                    sharedFilesCount = sharedFilesCount,
-                    onCopyWebUrl = onCopyWebUrl,
-                    onShowWebQr = onShowWebQr,
-                    onToggleServer = onToggleReceiving
-                )
-            } else if (isExpanded) {
-                FastShareCard {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = FastShareIcons.Language,
-                            contentDescription = null,
-                            tint = fastShareColors.onPill,
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Text(
-                            text = strings.webShareCardTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            textAlign = TextAlign.Center
-                        )
-                        Text(
-                            text = strings.qrOfflineHint,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
-                    }
+    val heroCard: @Composable () -> Unit = {
+        ReceiveHeroCard(
+            deviceName = settings.deviceName,
+            localIp = localIp,
+            connectivityStatus = connectivityStatus,
+            strings = strings,
+            sessionPin = sessionPin,
+            isReceivingActive = isReceivingActive,
+            onToggleReceiving = onToggleReceiving,
+            onRegeneratePin = onRegeneratePin
+        )
+    }
+
+    val browserCard: @Composable () -> Unit = {
+        if (localIp != null) {
+            TwoWayWebShareCard(
+                strings = strings,
+                localIp = localIp,
+                httpPort = httpPort,
+                sessionPin = sessionPin,
+                isServerActive = isReceivingActive,
+                sharedFilesCount = sharedFilesCount,
+                onCopyWebUrl = onCopyWebUrl,
+                onToggleServer = onToggleReceiving
+            )
+        } else if (isExpanded) {
+            FastShareCard {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = FastShareIcons.Language,
+                        contentDescription = null,
+                        tint = fastShareColors.onPill,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Text(
+                        text = strings.browserShareTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = strings.wifiNotConnectedNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
         }
     }
 
     if (isExpanded) {
-        Row(
+        Column(
             modifier = modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-            verticalAlignment = Alignment.Top
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Box(modifier = Modifier.weight(1f)) {
-                identityAndOfflinePane()
-            }
-            Box(modifier = Modifier.weight(1f)) {
-                webAndTransfersPane()
+            alertsBlock()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Box(modifier = Modifier.weight(1f)) { heroCard() }
+                Box(modifier = Modifier.weight(1f)) { browserCard() }
             }
         }
     } else {
@@ -222,70 +200,249 @@ fun ReceiveTabContent(
             modifier = modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            SectionLabel(text = strings.appearSection)
+            alertsBlock()
+            heroCard()
+            browserCard()
+        }
+    }
+}
 
-            DeviceIdentityCard(
-                deviceName = settings.deviceName,
-                subtitle = visibilityText,
-                icon = FastShareIcons.Smartphone,
-                iconDescription = stringResource(R.string.cd_device_avatar),
-                turboEnabled = settings.turboMode,
-                modifier = Modifier.testTag("receive_identity_card")
-            )
+@Composable
+private fun ReceiveHeroCard(
+    deviceName: String,
+    localIp: String?,
+    connectivityStatus: NetworkConnectivityStatus,
+    strings: FastShareStrings,
+    sessionPin: String,
+    isReceivingActive: Boolean,
+    onToggleReceiving: () -> Unit,
+    onRegeneratePin: () -> Unit
+) {
+    val fastShareColors = LocalFastShareColors.current
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val statusSubtext = when {
+        !isReceivingActive -> strings.statusPausedShort
+        localIp != null -> "${strings.statusReadyShort} • $localIp"
+        connectivityStatus.isHotspotActive -> strings.hotspotActiveNotice
+        else -> strings.wifiNotConnectedNotice
+    }
 
-            AnimatedVisibility(visible = !connectivityStatus.isReadyForSharing) {
-                OfflineConnectivityCard(
-                    connectivityStatus = connectivityStatus,
-                    strings = strings,
-                    onEnableWifi = onEnableWifi,
-                    onEnableHotspot = onEnableHotspot
-                )
-            }
-
-            AnimatedVisibility(visible = pendingRequest != null) {
-                pendingRequest?.let { req ->
-                    IncomingRequestCard(
-                        request = req,
-                        strings = strings,
-                        onAccept = { onRespondIncoming(req.requestId, true) },
-                        onDecline = { onRespondIncoming(req.requestId, false) }
+    FastShareCard(modifier = Modifier.testTag("ready_to_receive_card")) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Top device identity + simple On/Pause pill
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("receive_identity_card"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(if (isReceivingActive) fastShareColors.avatarBg else fastShareColors.cardHigh),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = FastShareIcons.Smartphone,
+                        contentDescription = stringResource(R.string.cd_device_avatar),
+                        tint = if (isReceivingActive) fastShareColors.avatarFg else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
                     )
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = deviceName,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isReceivingActive && connectivityStatus.isReadyForSharing) {
+                                        fastShareColors.success
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                    }
+                                )
+                        )
+                        Text(
+                            text = statusSubtext,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = onToggleReceiving,
+                    shape = CircleShape,
+                    color = if (isReceivingActive) fastShareColors.cardHigh else fastShareColors.pill,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isReceivingActive) fastShareColors.innerOutline else primaryColor.copy(alpha = 0.3f)
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("receive_status_toggle_pill")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isReceivingActive) FastShareIcons.Pause else FastShareIcons.PlayArrow,
+                            contentDescription = null,
+                            tint = if (isReceivingActive) MaterialTheme.colorScheme.onSurfaceVariant else fastShareColors.onPill,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isReceivingActive) strings.pauseAction else strings.turnOnAction,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isReceivingActive) MaterialTheme.colorScheme.onSurfaceVariant else fastShareColors.onPill
+                        )
+                    }
                 }
             }
 
-            AnimatedVisibility(visible = activeTransfer != null) {
-                activeTransfer?.let { transfer ->
-                    ActiveTransferBanner(
-                        transfer = transfer,
-                        strings = strings,
-                        onCancel = onCancelTransfer
+            HorizontalDivider(color = fastShareColors.innerOutline)
+
+            // Compact live radar + big clear 4-digit PIN
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(68.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onToggleReceiving)
+                        .testTag("toggle_receive_emblem"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isReceivingActive) {
+                        val infiniteTransition = rememberInfiniteTransition(label = "radarPulse")
+                        val pulseScale by infiniteTransition.animateFloat(
+                            initialValue = 0.65f,
+                            targetValue = 1.32f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Restart
+                            ),
+                            label = "pulseScale"
+                        )
+                        val pulseAlpha by infiniteTransition.animateFloat(
+                            initialValue = 0.45f,
+                            targetValue = 0f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Restart
+                            ),
+                            label = "pulseAlpha"
+                        )
+                        Canvas(modifier = Modifier.matchParentSize()) {
+                            val maxRadius = size.minDimension / 2f
+                            drawCircle(
+                                color = primaryColor.copy(alpha = pulseAlpha),
+                                radius = (maxRadius * pulseScale).coerceAtMost(maxRadius),
+                                style = Stroke(width = 2.dp.toPx())
+                            )
+                            drawCircle(
+                                color = primaryColor.copy(alpha = 0.14f),
+                                radius = maxRadius * 0.68f
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(fastShareColors.cardHigh)
+                        )
+                    }
+
+                    Icon(
+                        imageVector = FastShareIcons.DownloadForOffline,
+                        contentDescription = stringResource(R.string.cd_receive_ready),
+                        tint = if (isReceivingActive) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(30.dp)
                     )
                 }
-            }
 
-            SectionLabel(text = strings.sharingWithYou)
-
-            ReadyToReceiveRadarCard(
-                strings = strings,
-                sessionPin = sessionPin,
-                tcpPort = tcpPort,
-                isReceivingActive = isReceivingActive,
-                onToggleReceiving = onToggleReceiving,
-                onRegeneratePin = onRegeneratePin
-            )
-
-            if (localIp != null) {
-                TwoWayWebShareCard(
-                    strings = strings,
-                    localIp = localIp,
-                    httpPort = httpPort,
-                    sessionPin = sessionPin,
-                    isServerActive = isReceivingActive,
-                    sharedFilesCount = sharedFilesCount,
-                    onCopyWebUrl = onCopyWebUrl,
-                    onShowWebQr = onShowWebQr,
-                    onToggleServer = onToggleReceiving
+                Text(
+                    text = if (isReceivingActive) strings.readyToReceive else strings.receivingPaused,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center
                 )
+
+                // Large, unmistakable PIN pill
+                Surface(
+                    shape = CircleShape,
+                    color = fastShareColors.cardHigh,
+                    border = BorderStroke(1.dp, fastShareColors.innerOutline)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 20.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = "${strings.pinPrefix}  ",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = sessionPin,
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 3.sp
+                            ),
+                            color = primaryColor
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        IconButton(
+                            onClick = onRegeneratePin,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("refresh_pin_button")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(primaryColor.copy(alpha = 0.12f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = FastShareIcons.Refresh,
+                                    contentDescription = stringResource(R.string.cd_refresh_pin),
+                                    tint = primaryColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -422,206 +579,6 @@ private fun OfflineConnectivityCard(
 }
 
 @Composable
-private fun ReadyToReceiveRadarCard(
-    strings: FastShareStrings,
-    sessionPin: String,
-    tcpPort: Int,
-    isReceivingActive: Boolean,
-    onToggleReceiving: () -> Unit,
-    onRegeneratePin: () -> Unit
-) {
-    val fastShareColors = LocalFastShareColors.current
-    val primaryColor = MaterialTheme.colorScheme.primary
-
-    FastShareCard(modifier = Modifier.testTag("ready_to_receive_card")) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = 200.dp)
-                .padding(vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(84.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onToggleReceiving)
-                    .testTag("toggle_receive_emblem"),
-                contentAlignment = Alignment.Center
-            ) {
-                if (isReceivingActive) {
-                    val infiniteTransition = rememberInfiniteTransition(label = "radarPulse")
-                    val pulseScale by infiniteTransition.animateFloat(
-                        initialValue = 0.65f,
-                        targetValue = 1.35f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
-                            repeatMode = RepeatMode.Restart
-                        ),
-                        label = "pulseScale"
-                    )
-                    val pulseAlpha by infiniteTransition.animateFloat(
-                        initialValue = 0.45f,
-                        targetValue = 0f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
-                            repeatMode = RepeatMode.Restart
-                        ),
-                        label = "pulseAlpha"
-                    )
-                    Canvas(modifier = Modifier.matchParentSize()) {
-                        val maxRadius = size.minDimension / 2f
-                        drawCircle(
-                            color = primaryColor.copy(alpha = pulseAlpha),
-                            radius = (maxRadius * pulseScale).coerceAtMost(maxRadius),
-                            style = Stroke(width = 2.dp.toPx())
-                        )
-                        drawCircle(
-                            color = primaryColor.copy(alpha = 0.14f),
-                            radius = maxRadius * 0.68f
-                        )
-                    }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
-                            .background(fastShareColors.cardHigh)
-                    )
-                }
-
-                Icon(
-                    imageVector = FastShareIcons.SwapHoriz,
-                    contentDescription = stringResource(R.string.cd_receive_ready),
-                    tint = if (isReceivingActive) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(34.dp)
-                )
-            }
-
-            Text(
-                text = if (isReceivingActive) strings.readyToReceive else strings.receivingPaused,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Surface(
-                shape = CircleShape,
-                color = fastShareColors.cardHigh,
-                border = BorderStroke(1.dp, fastShareColors.innerOutline)
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 18.dp, end = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = "${strings.pinPrefix}: ",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                    Text(
-                        text = sessionPin,
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontFamily = MonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp
-                        ),
-                        color = primaryColor,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                    Box(
-                        modifier = Modifier
-                            .padding(horizontal = 10.dp)
-                            .width(1.dp)
-                            .height(14.dp)
-                            .background(fastShareColors.innerOutline)
-                    )
-                    Text(
-                        text = strings.httpAndTcp,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = MonoFontFamily,
-                            fontWeight = FontWeight.Medium
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    IconButton(
-                        onClick = onRegeneratePin,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("refresh_pin_button")
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(primaryColor.copy(alpha = 0.12f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = FastShareIcons.Refresh,
-                                contentDescription = stringResource(R.string.cd_refresh_pin),
-                                tint = primaryColor,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            Surface(
-                onClick = onToggleReceiving,
-                shape = CircleShape,
-                color = if (isReceivingActive) fastShareColors.cardHigh else fastShareColors.pill,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (isReceivingActive) fastShareColors.innerOutline else primaryColor.copy(alpha = 0.25f)
-                ),
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("receive_status_toggle_pill")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
-                ) {
-                    Icon(
-                        imageVector = if (isReceivingActive) FastShareIcons.Pause else FastShareIcons.PlayArrow,
-                        contentDescription = null,
-                        tint = if (isReceivingActive) MaterialTheme.colorScheme.onSurfaceVariant else fastShareColors.onPill,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = if (isReceivingActive) {
-                            "${strings.tapToPause} (:$tcpPort)"
-                        } else {
-                            strings.tapToResume
-                        },
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                        color = if (isReceivingActive) MaterialTheme.colorScheme.onSurfaceVariant else fastShareColors.onPill,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun IncomingRequestCard(
     request: IncomingTransferRequest,
     strings: FastShareStrings,
@@ -640,8 +597,8 @@ private fun IncomingRequestCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "${strings.incomingFileTitle} • ${request.protocol}",
-                style = MaterialTheme.typography.labelMedium,
+                text = strings.incomingFileTitle,
+                style = MaterialTheme.typography.labelLarge,
                 color = fastShareColors.onPill
             )
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -653,7 +610,7 @@ private fun IncomingRequestCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${request.senderName} (${request.senderIp}) • ${FormatUtils.formatFileSize(request.sizeBytes)}",
+                    text = "${request.senderName} • ${FormatUtils.formatFileSize(request.sizeBytes)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = fastShareColors.onPill.copy(alpha = 0.85f)
                 )

@@ -4,6 +4,6 @@
     <item
         android:width="112dp"
         android:height="112dp"
-        android:drawable="@drawable/fast_share_logo_fg"
+        android:drawable="@drawable/fast_share_logo"
         android:gravity="center" />
 </layer-list>

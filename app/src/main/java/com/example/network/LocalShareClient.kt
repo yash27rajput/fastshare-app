@@ -222,7 +222,7 @@ class LocalShareClient(
 
         var sentBytes = 0L
         var resumeOffset = 0L
-        val startMs = System.currentTimeMillis()
+        var transferStartMs = System.currentTimeMillis()
 
         try {
             socket.tcpNoDelay = true
@@ -334,6 +334,11 @@ class LocalShareClient(
                     remainingToSkip -= count
                 }
 
+                transferStartMs = System.currentTimeMillis()
+                var speedWindowStartMs = transferStartMs
+                var speedWindowStartBytes = sentBytes
+                var smoothedSpeedBps = 0L
+
                 while (sentBytes < file.sizeBytes) {
                     if (cancelledByUser) {
                         return SendFileResult(
@@ -370,8 +375,26 @@ class LocalShareClient(
                     val now = System.currentTimeMillis()
                     if (now - lastUiUpdate >= 100L || sentBytes >= file.sizeBytes) {
                         lastUiUpdate = now
-                        val sec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
+                        val windowElapsedMs = now - speedWindowStartMs
+                        val sessionElapsedSec = ((now - transferStartMs).coerceAtLeast(1L)) / 1000.0
                         val sessionBytes = (sentBytes - resumeOffset).coerceAtLeast(0L)
+                        val avgSpeedBps = (sessionBytes / sessionElapsedSec).toLong()
+                        val instantSpeedBps = if (windowElapsedMs >= 200L) {
+                            val windowBytes = (sentBytes - speedWindowStartBytes).coerceAtLeast(0L)
+                            val bps = ((windowBytes * 1000.0) / windowElapsedMs.toDouble()).toLong()
+                            if (windowElapsedMs >= 1000L) {
+                                speedWindowStartMs = now
+                                speedWindowStartBytes = sentBytes
+                            }
+                            bps
+                        } else {
+                            avgSpeedBps
+                        }
+                        smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
+                            instantSpeedBps.coerceAtLeast(avgSpeedBps)
+                        } else {
+                            ((smoothedSpeedBps * 6L + instantSpeedBps * 4L) / 10L).coerceAtLeast(1L)
+                        }
                         onProgress(
                             ActiveTransferState(
                                 fileName = file.displayName,
@@ -379,7 +402,7 @@ class LocalShareClient(
                                 direction = TransferDirection.SENT,
                                 transferredBytes = sentBytes,
                                 totalBytes = file.sizeBytes.coerceAtLeast(sentBytes),
-                                speedBytesPerSec = (sessionBytes / sec).toLong(),
+                                speedBytesPerSec = smoothedSpeedBps,
                                 isTurbo = turboMode,
                                 chunkSizeKb = adapter.activePlan.chunkSizeKb,
                                 integrityLabel = adapter.activePlan.integrityMode,
@@ -411,7 +434,7 @@ class LocalShareClient(
                 )
             }
 
-            val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+            val elapsedSec = ((System.currentTimeMillis() - transferStartMs).coerceAtLeast(1L)) / 1000.0
             val effectiveBytes = (sentBytes - resumeOffset).coerceAtLeast(0L)
             return SendFileResult(
                 status = TransferStatus.DONE,

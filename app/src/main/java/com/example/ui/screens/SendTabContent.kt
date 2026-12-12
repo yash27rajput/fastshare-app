@@ -10,6 +10,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,14 +18,15 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +35,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,7 +58,6 @@ import com.example.model.SelectedFileItem
 import com.example.model.UserSettings
 import com.example.network.NetworkConnectivityStatus
 import com.example.ui.components.ActiveTransferBanner
-import com.example.ui.components.DeviceIdentityCard
 import com.example.ui.components.FastShareCard
 import com.example.ui.components.LocalImageThumbnail
 import com.example.ui.components.SectionLabel
@@ -84,97 +88,103 @@ fun SendTabContent(
     onOpenManualConnect: () -> Unit,
     onSendToDevice: (NearbyDevice) -> Unit,
     onCopyWebUrl: (String) -> Unit,
-    onShowWebQr: () -> Unit,
     onToggleServer: () -> Unit,
     onCancelTransfer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val fastShareColors = LocalFastShareColors.current
+    var showBrowserShare by rememberSaveable { mutableStateOf(false) }
 
-    val statusText = when {
-        localIp != null -> "${strings.wifiReady} • $localIp"
-        connectivityStatus.isHotspotActive -> strings.hotspotActiveNotice
-        else -> strings.wifiNotConnectedNotice
-    }
-
-    val filePickerAndQueueSection: @Composable () -> Unit = {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            DeviceIdentityCard(
-                deviceName = settings.deviceName,
-                subtitle = statusText,
-                icon = FastShareIcons.Wifi,
-                iconDescription = stringResource(R.string.cd_wifi_status),
-                turboEnabled = settings.turboMode,
-                modifier = Modifier.testTag("send_identity_card")
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    onClick = onPickFiles,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    contentPadding = PaddingValues(vertical = 14.dp, horizontal = 18.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("select_files_button")
+    // Step 1: Pick files & preview selected files
+    val step1PickFilesSection: @Composable () -> Unit = {
+        FastShareCard(modifier = Modifier.testTag("selected_files_card")) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = strings.selectFilesCta,
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                    val headerText = if (selectedFiles.isEmpty()) {
+                        strings.step1PickFiles
+                    } else {
+                        val totalBytes = selectedFiles.sumOf { it.sizeBytes }
+                        "${strings.step1PickFiles} (${selectedFiles.size} • ${FormatUtils.formatFileSize(totalBytes)})"
+                    }
+                    SectionLabel(text = headerText)
 
-                FilledTonalButton(
-                    onClick = onPickPhotos,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = fastShareColors.card,
-                        contentColor = MaterialTheme.colorScheme.primary
-                    ),
-                    border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
-                    contentPadding = PaddingValues(vertical = 14.dp, horizontal = 14.dp),
-                    modifier = Modifier.testTag("select_photos_button")
-                ) {
-                    Icon(
-                        imageVector = FastShareIcons.PhotoLibrary,
-                        contentDescription = strings.selectPhotosCta,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            AnimatedVisibility(visible = selectedFiles.isNotEmpty()) {
-                FastShareCard(modifier = Modifier.testTag("selected_files_card")) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                    if (selectedFiles.isNotEmpty()) {
+                        TextButton(
+                            onClick = onClearFiles,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.testTag("clear_selected_files_button")
                         ) {
-                            val totalBytes = selectedFiles.sumOf { it.sizeBytes }
-                            SectionLabel(
-                                text = "${strings.selectedFilesTitle} (${selectedFiles.size} • ${FormatUtils.formatFileSize(totalBytes)})"
-                            )
-                            TextButton(
-                                onClick = onClearFiles,
-                                modifier = Modifier.testTag("clear_selected_files_button")
-                            ) {
-                                Text(strings.clearAll, style = MaterialTheme.typography.labelMedium)
-                            }
+                            Text(strings.clearAll, style = MaterialTheme.typography.labelMedium)
                         }
+                    }
+                }
 
+                // Two clear, evenly labeled buttons: Files + Photos
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onPickFiles,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        contentPadding = PaddingValues(vertical = 13.dp, horizontal = 14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("select_files_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = strings.pickAnyFile,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = onPickPhotos,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = fastShareColors.pill,
+                            contentColor = fastShareColors.onPill
+                        ),
+                        contentPadding = PaddingValues(vertical = 13.dp, horizontal = 14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("select_photos_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.PhotoLibrary,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = strings.pickGallery,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = selectedFiles.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HorizontalDivider(color = fastShareColors.innerOutline)
                         selectedFiles.forEach { file ->
                             SelectedFileRow(
                                 file = file,
@@ -184,94 +194,69 @@ fun SendTabContent(
                     }
                 }
             }
-
-            if (localIp != null) {
-                TwoWayWebShareCard(
-                    strings = strings,
-                    localIp = localIp,
-                    httpPort = httpPort,
-                    sessionPin = sessionPin,
-                    isServerActive = isServerActive,
-                    sharedFilesCount = selectedFiles.size,
-                    onCopyWebUrl = onCopyWebUrl,
-                    onShowWebQr = onShowWebQr,
-                    onToggleServer = onToggleServer
-                )
-            }
         }
     }
 
-    val devicesAndTransferSection: @Composable () -> Unit = {
+    // Step 2: Choose nearby device (or Use IP)
+    val step2DevicesSection: @Composable () -> Unit = {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            AnimatedVisibility(visible = activeTransfer != null) {
-                activeTransfer?.let { transfer ->
-                    ActiveTransferBanner(
-                        transfer = transfer,
-                        strings = strings,
-                        onCancel = onCancelTransfer
-                    )
-                }
-            }
-
             FastShareCard(modifier = Modifier.testTag("nearby_devices_card")) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
-                            SectionLabel(text = strings.nearbyDevicesTitle)
-                            if (isScanning) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            SectionLabel(text = strings.step2ChooseDevice)
+                            val subtitle = when {
+                                isScanning -> strings.scanningNearby
+                                nearbyDevices.isNotEmpty() -> strings.deviceConnectedStatus
+                                else -> null
+                            }
+                            if (subtitle != null) {
                                 Text(
-                                    text = strings.scanningNearby,
+                                    text = subtitle,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (nearbyDevices.isNotEmpty() && !isScanning) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                     modifier = Modifier.padding(start = 4.dp, top = 2.dp)
                                 )
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            val angle = if (isScanning) {
-                                val spinTransition = rememberInfiniteTransition(label = "scanSpin")
-                                val animatedAngle by spinTransition.animateFloat(
-                                    initialValue = 0f,
-                                    targetValue = 360f,
-                                    animationSpec = infiniteRepeatable(
-                                        animation = tween(1400, easing = LinearEasing),
-                                        repeatMode = RepeatMode.Restart
-                                    ),
-                                    label = "scanAngle"
-                                )
-                                animatedAngle
-                            } else {
-                                0f
-                            }
-                            IconButton(
-                                onClick = onRescanDevices,
-                                modifier = Modifier.testTag("rescan_devices_button")
-                            ) {
-                                Icon(
-                                    imageVector = FastShareIcons.Refresh,
-                                    contentDescription = stringResource(R.string.cd_scan_devices),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.rotate(angle)
-                                )
-                            }
-                            IconButton(
-                                onClick = onOpenManualConnect,
-                                modifier = Modifier.testTag("manual_connect_icon_button")
-                            ) {
-                                Icon(
-                                    imageVector = FastShareIcons.AddLink,
-                                    contentDescription = stringResource(R.string.cd_manual_connect),
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
+                        val angle = if (isScanning) {
+                            val spinTransition = rememberInfiniteTransition(label = "scanSpin")
+                            val animatedAngle by spinTransition.animateFloat(
+                                initialValue = 0f,
+                                targetValue = 360f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(1400, easing = LinearEasing),
+                                    repeatMode = RepeatMode.Restart
+                                ),
+                                label = "scanAngle"
+                            )
+                            animatedAngle
+                        } else {
+                            0f
+                        }
+
+                        IconButton(
+                            onClick = onRescanDevices,
+                            modifier = Modifier.testTag("rescan_devices_button")
+                        ) {
+                            Icon(
+                                imageVector = FastShareIcons.Refresh,
+                                contentDescription = stringResource(R.string.cd_scan_devices),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.rotate(angle)
+                            )
                         }
                     }
 
@@ -279,13 +264,13 @@ fun SendTabContent(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 18.dp, horizontal = 8.dp),
+                                .padding(vertical = 12.dp, horizontal = 6.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(52.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(fastShareColors.cardHigh),
                                 contentAlignment = Alignment.Center
@@ -294,7 +279,7 @@ fun SendTabContent(
                                     imageVector = FastShareIcons.Radar,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(26.dp)
+                                    modifier = Modifier.size(24.dp)
                                 )
                             }
                             Text(
@@ -309,32 +294,123 @@ fun SendTabContent(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            FilledTonalButton(
-                                onClick = onOpenManualConnect,
-                                shape = CircleShape,
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = fastShareColors.pill,
-                                    contentColor = fastShareColors.onPill
-                                ),
-                                modifier = Modifier.testTag("connect_via_ip_button")
-                            ) {
-                                Icon(
-                                    imageVector = FastShareIcons.AddLink,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.size(6.dp))
-                                Text(strings.connectViaIp)
-                            }
                         }
                     } else {
-                        nearbyDevices.forEach { device ->
-                            NearbyDeviceRow(
-                                device = device,
-                                sendLabel = strings.sendAction,
-                                onSend = { onSendToDevice(device) }
-                            )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            nearbyDevices.forEach { device ->
+                                NearbyDeviceRow(
+                                    device = device,
+                                    strings = strings,
+                                    onSend = { onSendToDevice(device) }
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = fastShareColors.innerOutline)
+
+                    // Direct IP connect option
+                    FilledTonalButton(
+                        onClick = onOpenManualConnect,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = fastShareColors.cardHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                        contentPadding = PaddingValues(vertical = 11.dp, horizontal = 14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("connect_via_ip_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.AddLink,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = strings.ipShortAction,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Optional compact collapsible Browser/PC Share at the bottom
+            if (localIp != null) {
+                if (showBrowserShare) {
+                    TwoWayWebShareCard(
+                        strings = strings,
+                        localIp = localIp,
+                        httpPort = httpPort,
+                        sessionPin = sessionPin,
+                        isServerActive = isServerActive,
+                        sharedFilesCount = selectedFiles.size,
+                        onCopyWebUrl = onCopyWebUrl,
+                        onToggleServer = onToggleServer
+                    )
+                } else {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .clickable { showBrowserShare = true }
+                            .testTag("expand_browser_share_card"),
+                        shape = RoundedCornerShape(22.dp),
+                        color = fastShareColors.card,
+                        border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
+                        shadowElevation = fastShareColors.cardShadowElevation
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(fastShareColors.cardHigh),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = FastShareIcons.Language,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.browserShareTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = strings.browserShareHint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = fastShareColors.pill
+                            ) {
+                                Text(
+                                    text = strings.openLinkChip,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = fastShareColors.onPill,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -342,26 +418,32 @@ fun SendTabContent(
         }
     }
 
-    if (isExpanded) {
-        Row(
-            modifier = modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-            verticalAlignment = Alignment.Top
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                filePickerAndQueueSection()
-            }
-            Box(modifier = Modifier.weight(1f)) {
-                devicesAndTransferSection()
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        AnimatedVisibility(visible = activeTransfer != null) {
+            activeTransfer?.let { transfer ->
+                ActiveTransferBanner(
+                    transfer = transfer,
+                    strings = strings,
+                    onCancel = onCancelTransfer
+                )
             }
         }
-    } else {
-        Column(
-            modifier = modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            filePickerAndQueueSection()
-            devicesAndTransferSection()
+
+        if (isExpanded) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Box(modifier = Modifier.weight(1f)) { step1PickFilesSection() }
+                Box(modifier = Modifier.weight(1f)) { step2DevicesSection() }
+            }
+        } else {
+            step1PickFilesSection()
+            step2DevicesSection()
         }
     }
 }
@@ -374,29 +456,29 @@ private fun SelectedFileRow(
     val fastShareColors = LocalFastShareColors.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         color = fastShareColors.cardHigh,
         border = BorderStroke(1.dp, fastShareColors.innerOutline)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (file.mimeType.startsWith("image/")) {
                 LocalImageThumbnail(
                     uri = file.uri,
                     contentDescription = file.displayName,
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(38.dp)
                         .clip(RoundedCornerShape(10.dp))
                 )
             } else {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(38.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(fastShareColors.pill),
                     contentAlignment = Alignment.Center
@@ -405,7 +487,7 @@ private fun SelectedFileRow(
                         imageVector = iconForMimeType(file.mimeType),
                         contentDescription = null,
                         tint = fastShareColors.onPill,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -443,12 +525,15 @@ private fun SelectedFileRow(
 @Composable
 private fun NearbyDeviceRow(
     device: NearbyDevice,
-    sendLabel: String,
+    strings: FastShareStrings,
     onSend: () -> Unit
 ) {
     val fastShareColors = LocalFastShareColors.current
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        onClick = onSend,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("send_to_${device.ipAddress}"),
         shape = RoundedCornerShape(18.dp),
         color = fastShareColors.cardHigh,
         border = BorderStroke(1.dp, fastShareColors.innerOutline)
@@ -467,34 +552,33 @@ private fun NearbyDeviceRow(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
-                        .background(fastShareColors.card),
+                        .background(fastShareColors.pill),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = FastShareIcons.Devices,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = fastShareColors.onPill,
                         modifier = Modifier.size(20.dp)
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = device.name,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val subtitle = if (!device.prefilledPin.isNullOrBlank()) {
-                        "${device.ipAddress} • ${device.protocolLabel} • PIN ✓"
-                    } else {
-                        "${device.ipAddress} • ${device.protocolLabel}"
-                    }
                     Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                        text = if (!device.prefilledPin.isNullOrBlank()) {
+                            strings.pinSavedShort
+                        } else {
+                            strings.deviceReadyShort
+                        },
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -502,19 +586,17 @@ private fun NearbyDeviceRow(
                 }
             }
 
-            Spacer(modifier = Modifier.size(8.dp))
+            Spacer(modifier = Modifier.width(8.dp))
 
             Surface(
-                onClick = onSend,
                 shape = CircleShape,
-                color = fastShareColors.pill,
-                modifier = Modifier.testTag("send_to_${device.ipAddress}")
+                color = MaterialTheme.colorScheme.primary
             ) {
                 Text(
-                    text = sendLabel,
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = fastShareColors.onPill,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    text = strings.sendAction,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
             }
         }

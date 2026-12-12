@@ -29,13 +29,12 @@ import com.example.network.LocalShareServer
 import com.example.network.NetworkConnectivityStatus
 import com.example.network.NetworkUtils
 import com.example.network.NsdDiscoveryManager
-import com.example.network.ParsedQrResult
-import com.example.network.QrCodeUtils
 import com.example.optimization.DeviceCapabilityDetector
 import com.example.optimization.SmartPerformanceEngine
 import com.example.service.TransferForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -85,7 +84,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     val transferHistory: StateFlow<List<TransferHistoryEntity>> = historyRepository.historyFlow.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
 
@@ -123,7 +122,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         mergedNsd + manualList.filterNot { it.ipAddress in nsdIps }
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
 
@@ -139,12 +138,6 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _showSettingsDialog = MutableStateFlow(false)
     val showSettingsDialog: StateFlow<Boolean> = _showSettingsDialog.asStateFlow()
-
-    private val _showQrHubDialog = MutableStateFlow(false)
-    val showQrHubDialog: StateFlow<Boolean> = _showQrHubDialog.asStateFlow()
-
-    private val _showQrHubWebMode = MutableStateFlow(false)
-    val showQrHubWebMode: StateFlow<Boolean> = _showQrHubWebMode.asStateFlow()
 
     private val _showManualConnectDialog = MutableStateFlow(false)
     val showManualConnectDialog: StateFlow<Boolean> = _showManualConnectDialog.asStateFlow()
@@ -221,8 +214,13 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                 historyRepository.removeTransferSession(transferId)
             }
         },
+        onTransferPathUpdated = { transferKey, savedPath ->
+            viewModelScope.launch(Dispatchers.IO) {
+                historyRepository.updateLocalFilePath(transferKey, savedPath)
+            }
+        },
         onTransferCompleted = { entity ->
-            viewModelScope.launch {
+            viewModelScope.launch(Dispatchers.IO) {
                 historyRepository.recordTransfer(entity)
                 val strings = stringsFor(settings.value.language)
                 _snackbarMessage.value = if (entity.status == TransferStatus.DONE.name) {
@@ -274,6 +272,19 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                     TransferForegroundService.stop(appContext)
                 }
             }
+        }
+
+        // Automatically stop NSD device scanning once a device is discovered or a transfer starts
+        viewModelScope.launch {
+            combine(nsdManager.discoveredDevices, activeTransfer) { nsdDevices, transfer ->
+                nsdDevices.size to (transfer != null)
+            }
+                .distinctUntilChanged()
+                .collect { (nsdCount, isTransferring) ->
+                    if ((nsdCount > 0 || isTransferring) && isScanning.value) {
+                        nsdManager.stopDiscovery()
+                    }
+                }
         }
 
         // Run startup initialization off the main thread so the animated logo screen
@@ -350,7 +361,11 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun selectTab(tab: ShareTab) {
         _selectedTab.value = tab
-        if (tab == ShareTab.SEND && !isScanning.value) {
+        if (tab == ShareTab.SEND &&
+            !isScanning.value &&
+            nearbyDevices.value.isEmpty() &&
+            activeTransfer.value == null
+        ) {
             nsdManager.startDiscovery()
         }
     }
@@ -369,21 +384,6 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         _showSettingsDialog.value = false
     }
 
-    fun openQrHub(preferWebMode: Boolean = false) {
-        refreshNetworkState()
-        if (preferWebMode && !_connectivityStatus.value.isReadyForSharing) {
-            _showConnectivityPrompt.value = true
-            return
-        }
-        _showQrHubWebMode.value = preferWebMode
-        _showQrHubDialog.value = true
-    }
-
-    fun closeQrHub() {
-        _showQrHubDialog.value = false
-        _showQrHubWebMode.value = false
-    }
-
     fun openConnectivityPromptIfNeeded() {
         viewModelScope.launch(Dispatchers.IO) {
             val ip = NetworkUtils.getLocalIpv4Address()
@@ -396,43 +396,6 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun dismissConnectivityPrompt() {
         _showConnectivityPrompt.value = false
-    }
-
-    fun onQrCodeScanned(rawText: String) {
-        val strings = stringsFor(settings.value.language)
-        when (val parsed = QrCodeUtils.parseQrPayload(rawText)) {
-            is ParsedQrResult.FastSharePeer -> {
-                _showQrHubDialog.value = false
-                val peer = parsed.device
-                _manualDevices.value =
-                    _manualDevices.value.filterNot { it.ipAddress == peer.ipAddress } + peer
-                _selectedTab.value = ShareTab.SEND
-
-                if (_selectedFiles.value.isNotEmpty() && !parsed.pin.isNullOrBlank()) {
-                    sendSelectedFilesToDevice(peer, parsed.pin)
-                } else {
-                    _snackbarMessage.value = "${strings.qrPairedSuccess}: ${peer.name}"
-                }
-            }
-
-            ParsedQrResult.Invalid -> {
-                _snackbarMessage.value = strings.qrInvalidCode
-            }
-        }
-    }
-
-    fun decodeQrFromPickedImage(uri: Uri) {
-        val strings = stringsFor(settings.value.language)
-        viewModelScope.launch {
-            val decoded = withContext(Dispatchers.IO) {
-                QrCodeUtils.decodeFromImageUri(appContext, uri)
-            }
-            if (decoded.isNullOrBlank()) {
-                _snackbarMessage.value = strings.qrNoCodeInImage
-            } else {
-                onQrCodeScanned(decoded)
-            }
-        }
     }
 
     fun onSaveFolderSelected(uri: Uri) {
@@ -540,7 +503,9 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                                 )
                             }
                         }
-                        nsdManager.restartDiscovery()
+                        if (nearbyDevices.value.isEmpty() && activeTransfer.value == null) {
+                            nsdManager.restartDiscovery()
+                        }
                     }
                 }
 
@@ -611,6 +576,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
             prefilledPin = cleanPin
         )
         _manualDevices.value = _manualDevices.value.filterNot { it.ipAddress == cleanIp } + manualDevice
+        nsdManager.stopDiscovery()
         _showManualConnectDialog.value = false
 
         if (_selectedFiles.value.isNotEmpty() && cleanPin != null) {
@@ -666,6 +632,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 activeSendSignature = requestSignature
+                nsdManager.stopDiscovery()
                 sendJob = viewModelScope.launch {
                     try {
                         var allDone = true
@@ -688,21 +655,23 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                             } else {
                                 ""
                             }
-                            historyRepository.recordTransfer(
-                                TransferHistoryEntity(
-                                    fileName = file.displayName,
-                                    sizeBytes = file.sizeBytes.coerceAtLeast(result.bytesTransferred),
-                                    speedBytesPerSec = result.speedBytesPerSec,
-                                    direction = TransferDirection.SENT.name,
-                                    status = result.status.name,
-                                    peerName = device.name,
-                                    peerIp = device.ipAddress,
-                                    protocol = if (settings.value.turboMode) "TCP Turbo" else "TCP",
-                                    localFilePath = null,
-                                    mimeType = file.mimeType,
-                                    transferKey = transferKey
+                            withContext(Dispatchers.IO + NonCancellable) {
+                                historyRepository.recordTransfer(
+                                    TransferHistoryEntity(
+                                        fileName = file.displayName,
+                                        sizeBytes = file.sizeBytes.coerceAtLeast(result.bytesTransferred),
+                                        speedBytesPerSec = result.speedBytesPerSec,
+                                        direction = TransferDirection.SENT.name,
+                                        status = result.status.name,
+                                        peerName = device.name,
+                                        peerIp = device.ipAddress,
+                                        protocol = if (settings.value.turboMode) "TCP Turbo" else "TCP",
+                                        localFilePath = null,
+                                        mimeType = file.mimeType,
+                                        transferKey = transferKey
+                                    )
                                 )
-                            )
+                            }
                             if (result.status != TransferStatus.DONE) {
                                 allDone = false
                                 _snackbarMessage.value = when {

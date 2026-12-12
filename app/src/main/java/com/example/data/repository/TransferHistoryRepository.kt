@@ -52,6 +52,15 @@ class TransferHistoryRepository(
         }
     }
 
+    suspend fun updateLocalFilePath(transferKey: String, localFilePath: String) = recordMutex.withLock {
+        if (transferKey.isBlank() || localFilePath.isBlank()) return@withLock
+        try {
+            dao.updateLocalFilePathByTransferKey(transferKey, localFilePath)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to update localFilePath for transferKey=$transferKey", e)
+        }
+    }
+
     suspend fun deleteEntry(id: Long) {
         try {
             dao.deleteById(id)

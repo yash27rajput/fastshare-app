@@ -89,6 +89,14 @@ data class ActiveTransferState(
 ) {
     val progress: Float
         get() = if (totalBytes > 0L) (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+
+    val remainingSeconds: Long?
+        get() {
+            if (speedBytesPerSec <= 0L || totalBytes <= 0L) return null
+            val remainingBytes = (totalBytes - transferredBytes).coerceAtLeast(0L)
+            if (remainingBytes == 0L) return 0L
+            return ((remainingBytes + speedBytesPerSec - 1L) / speedBytesPerSec).coerceAtLeast(1L)
+        }
 }
 
 object FormatUtils {
@@ -115,5 +123,32 @@ object FormatUtils {
             bytesPerSec >= mb -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / mb)
             else -> String.format(Locale.US, "%.0f KB/s", bytesPerSec / kb)
         }
+    }
+
+    fun formatSpeedPerMinute(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return "0 KB/min"
+        val bytesPerMin = bytesPerSec.toDouble() * 60.0
+        val kb = 1024.0
+        val mb = kb * 1024.0
+        val gb = mb * 1024.0
+        return when {
+            bytesPerMin >= gb -> String.format(Locale.US, "%.2f GB/min", bytesPerMin / gb)
+            bytesPerMin >= mb -> String.format(Locale.US, "%.1f MB/min", bytesPerMin / mb)
+            else -> String.format(Locale.US, "%.0f KB/min", bytesPerMin / kb)
+        }
+    }
+
+    fun formatEta(remainingSeconds: Long?, suffix: String = "left"): String {
+        if (remainingSeconds == null) return ""
+        if (remainingSeconds <= 0L) return "0s $suffix"
+        val hours = remainingSeconds / 3600L
+        val minutes = (remainingSeconds % 3600L) / 60L
+        val seconds = remainingSeconds % 60L
+        val duration = when {
+            hours > 0L -> String.format(Locale.US, "%dh %02dm", hours, minutes)
+            minutes > 0L -> String.format(Locale.US, "%dm %02ds", minutes, seconds)
+            else -> "${seconds}s"
+        }
+        return "$duration $suffix"
     }
 }

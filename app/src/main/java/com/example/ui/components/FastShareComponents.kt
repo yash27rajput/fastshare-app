@@ -5,19 +5,25 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -26,9 +32,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -39,6 +42,7 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,9 +55,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -151,41 +157,6 @@ fun FastShareTopBar(
 }
 
 @Composable
-fun QrFloatingActionButton(
-    strings: FastShareStrings,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    ExtendedFloatingActionButton(
-        onClick = onClick,
-        shape = RoundedCornerShape(20.dp),
-        containerColor = MaterialTheme.colorScheme.primary,
-        contentColor = MaterialTheme.colorScheme.onPrimary,
-        elevation = FloatingActionButtonDefaults.elevation(
-            defaultElevation = 6.dp,
-            pressedElevation = 10.dp
-        ),
-        icon = {
-            Icon(
-                imageVector = FastShareIcons.QrCodeScanner,
-                contentDescription = stringResource(R.string.cd_qr_hub),
-                modifier = Modifier.size(22.dp)
-            )
-        },
-        text = {
-            Text(
-                text = strings.qrHubTitle,
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                maxLines = 1
-            )
-        },
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .testTag("qr_hub_button")
-    )
-}
-
-@Composable
 private fun TopBarCircleAction(
     icon: ImageVector,
     contentDescription: String,
@@ -194,9 +165,7 @@ private fun TopBarCircleAction(
 ) {
     val fastShareColors = LocalFastShareColors.current
     Box(
-        modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .testTag(testTag),
+        modifier = Modifier.minimumInteractiveComponentSize(),
         contentAlignment = Alignment.Center
     ) {
         Surface(
@@ -205,7 +174,9 @@ private fun TopBarCircleAction(
             color = fastShareColors.card,
             border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
             shadowElevation = fastShareColors.cardShadowElevation,
-            modifier = Modifier.size(40.dp)
+            modifier = Modifier
+                .size(40.dp)
+                .testTag(testTag)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
@@ -252,84 +223,6 @@ fun FastShareCard(
 }
 
 @Composable
-fun DeviceIdentityCard(
-    deviceName: String,
-    subtitle: String,
-    icon: ImageVector,
-    iconDescription: String,
-    turboEnabled: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val fastShareColors = LocalFastShareColors.current
-    FastShareCard(modifier = modifier) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(fastShareColors.avatarBg),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = iconDescription,
-                    tint = fastShareColors.avatarFg,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = deviceName,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (turboEnabled) {
-                Surface(
-                    shape = CircleShape,
-                    color = fastShareColors.cardHigh,
-                    border = BorderStroke(1.dp, fastShareColors.innerOutline)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Icon(
-                            imageVector = FastShareIcons.Bolt,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Text(
-                            text = "TURBO",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun ActiveTransferBanner(
     transfer: ActiveTransferState,
     strings: FastShareStrings,
@@ -342,10 +235,11 @@ fun ActiveTransferBanner(
     } else {
         strings.receivingFile
     }
+    val pct = (transfer.progress * 100).toInt()
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
-        color = fastShareColors.pill.copy(alpha = 0.9f),
+        color = fastShareColors.pill.copy(alpha = 0.92f),
         border = BorderStroke(fastShareColors.cardBorderWidth, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
     ) {
         Column(
@@ -358,26 +252,35 @@ fun ActiveTransferBanner(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    val headerText = buildString {
-                        append(title)
-                        append(" • ${transfer.chunkSizeKb} KB • ${transfer.integrityLabel}")
-                        if (transfer.isResuming) append(" • ${strings.resumingBadge}")
+                    val headerText = if (transfer.isResuming) {
+                        "$title • ${strings.resumingBadge}"
+                    } else {
+                        title
                     }
                     Text(
                         text = headerText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = fastShareColors.onPill,
+                        color = fastShareColors.onPill.copy(alpha = 0.85f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = transfer.fileName,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = fastShareColors.onPill,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Text(
+                    text = "$pct%",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = fastShareColors.onPill,
+                    modifier = Modifier.padding(horizontal = 6.dp)
+                )
                 IconButton(
                     onClick = onCancel,
                     modifier = Modifier.testTag("cancel_transfer_button")
@@ -411,10 +314,38 @@ fun ActiveTransferBanner(
                     color = fastShareColors.onPill
                 )
                 Text(
-                    text = "${FormatUtils.formatSpeed(transfer.speedBytesPerSec)} • ${(transfer.progress * 100).toInt()}%",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                    text = FormatUtils.formatSpeed(transfer.speedBytesPerSec),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.SemiBold
+                    ),
                     color = fastShareColors.onPill
                 )
+            }
+
+            if (transfer.speedBytesPerSec > 0L) {
+                val perMinText = FormatUtils.formatSpeedPerMinute(transfer.speedBytesPerSec)
+                val etaText = FormatUtils.formatEta(transfer.remainingSeconds, strings.etaRemainingSuffix)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = perMinText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = fastShareColors.onPill.copy(alpha = 0.88f)
+                    )
+                    if (etaText.isNotBlank()) {
+                        Text(
+                            text = etaText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = fastShareColors.onPill
+                        )
+                    }
+                }
             }
         }
     }
@@ -428,6 +359,12 @@ fun FloatingCurvedNavDock(
     modifier: Modifier = Modifier
 ) {
     val fastShareColors = LocalFastShareColors.current
+    val selectedIndex = when (selectedTab) {
+        ShareTab.RECEIVE -> 0
+        ShareTab.SEND -> 1
+        ShareTab.HISTORY -> 2
+    }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -437,48 +374,73 @@ fun FloatingCurvedNavDock(
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(30.dp),
             color = fastShareColors.card,
             border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
-            shadowElevation = 10.dp
+            shadowElevation = 12.dp
         ) {
-            Row(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
-                DockNavItem(
-                    label = strings.navReceive,
-                    icon = FastShareIcons.DownloadForOffline,
-                    contentDescription = stringResource(R.string.cd_nav_receive),
-                    selected = selectedTab == ShareTab.RECEIVE,
-                    onClick = { onSelectTab(ShareTab.RECEIVE) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("nav_receive_tab")
+                val tabWidth = maxWidth / 3
+                val indicatorOffsetX by animateDpAsState(
+                    targetValue = tabWidth * selectedIndex,
+                    animationSpec = spring(
+                        dampingRatio = 0.72f,
+                        stiffness = Spring.StiffnessMediumLow
+                    ),
+                    label = "dockSlidingIndicatorX"
                 )
-                DockNavItem(
-                    label = strings.navSend,
-                    icon = FastShareIcons.NearMe,
-                    contentDescription = stringResource(R.string.cd_nav_send),
-                    selected = selectedTab == ShareTab.SEND,
-                    onClick = { onSelectTab(ShareTab.SEND) },
+
+                // Smooth sliding active pill behind the selected tab
+                Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .testTag("nav_send_tab")
+                        .offset(x = indicatorOffsetX)
+                        .width(tabWidth)
+                        .height(64.dp)
+                        .padding(horizontal = 4.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(fastShareColors.pill)
                 )
-                DockNavItem(
-                    label = strings.navHistory,
-                    icon = FastShareIcons.Schedule,
-                    contentDescription = stringResource(R.string.cd_nav_history),
-                    selected = selectedTab == ShareTab.HISTORY,
-                    onClick = { onSelectTab(ShareTab.HISTORY) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("nav_history_tab")
-                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DockNavItem(
+                        label = strings.navReceive,
+                        icon = FastShareIcons.DownloadForOffline,
+                        contentDescription = stringResource(R.string.cd_nav_receive),
+                        selected = selectedTab == ShareTab.RECEIVE,
+                        onClick = { onSelectTab(ShareTab.RECEIVE) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("nav_receive_tab")
+                    )
+                    DockNavItem(
+                        label = strings.navSend,
+                        icon = FastShareIcons.NearMe,
+                        contentDescription = stringResource(R.string.cd_nav_send),
+                        selected = selectedTab == ShareTab.SEND,
+                        onClick = { onSelectTab(ShareTab.SEND) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("nav_send_tab")
+                    )
+                    DockNavItem(
+                        label = strings.navHistory,
+                        icon = FastShareIcons.Schedule,
+                        contentDescription = stringResource(R.string.cd_nav_history),
+                        selected = selectedTab == ShareTab.HISTORY,
+                        onClick = { onSelectTab(ShareTab.HISTORY) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("nav_history_tab")
+                    )
+                }
             }
         }
     }
@@ -494,53 +456,76 @@ private fun DockNavItem(
     modifier: Modifier = Modifier
 ) {
     val fastShareColors = LocalFastShareColors.current
-    val pillBg by animateColorAsState(
-        targetValue = if (selected) fastShareColors.pill else Color.Transparent,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "dockPillBg"
-    )
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val density = LocalDensity.current
+
     val iconTint by animateColorAsState(
         targetValue = if (selected) fastShareColors.onPill else MaterialTheme.colorScheme.onSurfaceVariant,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "dockIconTint"
     )
     val textColor by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (selected) fastShareColors.onPill else MaterialTheme.colorScheme.onSurfaceVariant,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "dockTextColor"
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = when {
+            isPressed -> 0.90f
+            selected -> 1.14f
+            else -> 1.0f
+        },
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "dockIconScale"
+    )
+    val iconLiftDp by animateDpAsState(
+        targetValue = if (selected) (-2).dp else 0.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "dockIconLift"
     )
 
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick)
-            .minimumInteractiveComponentSize()
-            .padding(vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .width(56.dp)
-                .height(30.dp)
-                .clip(CircleShape)
-                .background(pillBg),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = iconTint,
-                modifier = Modifier.size(20.dp)
+            .height(64.dp)
+            .padding(horizontal = 4.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(bounded = true),
+                onClick = onClick
             )
-        }
+            .minimumInteractiveComponentSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = iconTint,
+            modifier = Modifier
+                .size(27.dp)
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                    translationY = with(density) { iconLiftDp.toPx() }
+                }
+        )
+        Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
             ),
             color = textColor,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -564,10 +549,39 @@ fun FastShareNavigationRail(
             unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
             unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
         )
+
+        @Composable
+        fun RailAnimatedIcon(icon: ImageVector, cd: String, selected: Boolean) {
+            val scale by animateFloatAsState(
+                targetValue = if (selected) 1.12f else 1.0f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                ),
+                label = "railIconScale"
+            )
+            Icon(
+                imageVector = icon,
+                contentDescription = cd,
+                modifier = Modifier
+                    .size(27.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                    }
+            )
+        }
+
         NavigationRailItem(
             selected = selectedTab == ShareTab.RECEIVE,
             onClick = { onSelectTab(ShareTab.RECEIVE) },
-            icon = { Icon(FastShareIcons.DownloadForOffline, stringResource(R.string.cd_nav_receive)) },
+            icon = {
+                RailAnimatedIcon(
+                    FastShareIcons.DownloadForOffline,
+                    stringResource(R.string.cd_nav_receive),
+                    selectedTab == ShareTab.RECEIVE
+                )
+            },
             label = { Text(strings.navReceive) },
             colors = itemColors,
             modifier = Modifier.testTag("rail_receive_tab")
@@ -575,7 +589,13 @@ fun FastShareNavigationRail(
         NavigationRailItem(
             selected = selectedTab == ShareTab.SEND,
             onClick = { onSelectTab(ShareTab.SEND) },
-            icon = { Icon(FastShareIcons.NearMe, stringResource(R.string.cd_nav_send)) },
+            icon = {
+                RailAnimatedIcon(
+                    FastShareIcons.NearMe,
+                    stringResource(R.string.cd_nav_send),
+                    selectedTab == ShareTab.SEND
+                )
+            },
             label = { Text(strings.navSend) },
             colors = itemColors,
             modifier = Modifier.testTag("rail_send_tab")
@@ -583,7 +603,13 @@ fun FastShareNavigationRail(
         NavigationRailItem(
             selected = selectedTab == ShareTab.HISTORY,
             onClick = { onSelectTab(ShareTab.HISTORY) },
-            icon = { Icon(FastShareIcons.Schedule, stringResource(R.string.cd_nav_history)) },
+            icon = {
+                RailAnimatedIcon(
+                    FastShareIcons.Schedule,
+                    stringResource(R.string.cd_nav_history),
+                    selectedTab == ShareTab.HISTORY
+                )
+            },
             label = { Text(strings.navHistory) },
             colors = itemColors,
             modifier = Modifier.testTag("rail_history_tab")
@@ -621,7 +647,7 @@ fun LocalImageThumbnail(
                 context.contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, opts)
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 null
             }
         }
@@ -659,7 +685,6 @@ fun TwoWayWebShareCard(
     isServerActive: Boolean,
     sharedFilesCount: Int,
     onCopyWebUrl: (String) -> Unit,
-    onShowWebQr: () -> Unit,
     onToggleServer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -709,7 +734,7 @@ fun TwoWayWebShareCard(
 
             if (webUrl != null) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = fastShareColors.cardHigh,
                     border = BorderStroke(1.dp, fastShareColors.innerOutline),
                     modifier = Modifier.fillMaxWidth()
@@ -717,90 +742,65 @@ fun TwoWayWebShareCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = webUrl,
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontFamily = MonoFontFamily,
-                                    fontWeight = FontWeight.SemiBold
-                                ),
-                                color = primaryColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${strings.pinPrefix}: $sessionPin • " + if (sharedFilesCount > 0) {
-                                    "$sharedFilesCount ${strings.webShareReadyCount}"
-                                } else {
-                                    strings.webSharePickToShare
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(
-                            onClick = { onCopyWebUrl(webUrl) },
-                            modifier = Modifier.testTag("web_share_copy_button")
+                        Text(
+                            text = webUrl,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = primaryColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = fastShareColors.pill
                         ) {
-                            Icon(
-                                imageVector = FastShareIcons.ContentCopy,
-                                contentDescription = stringResource(R.string.cd_copy_url),
-                                tint = primaryColor,
-                                modifier = Modifier.size(20.dp)
+                            Text(
+                                text = "${strings.pinPrefix} $sessionPin",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = fastShareColors.onPill,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = { onCopyWebUrl(webUrl) },
-                        shape = CircleShape,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = fastShareColors.cardHigh,
-                            contentColor = primaryColor
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("web_share_copy_pill")
-                    ) {
-                        Icon(
-                            imageVector = FastShareIcons.ContentCopy,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text(strings.copyLink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+                if (sharedFilesCount > 0) {
+                    Text(
+                        text = "$sharedFilesCount ${strings.webShareReadyCount}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
 
-                    Button(
-                        onClick = onShowWebQr,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = primaryColor,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("web_share_qr_button")
-                    ) {
-                        Icon(
-                            imageVector = FastShareIcons.QrCode2,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text(strings.showWebQrAction, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+                Button(
+                    onClick = { onCopyWebUrl(webUrl) },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = primaryColor,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("web_share_copy_pill")
+                ) {
+                    Icon(
+                        imageVector = FastShareIcons.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(strings.copyLink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             } else if (localIp != null && !isServerActive) {
                 Button(

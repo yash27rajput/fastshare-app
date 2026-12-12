@@ -57,6 +57,7 @@ class LocalShareServer(
     val authManager: WebAuthManager = WebAuthManager(),
     private val onSessionUpdated: ((TransferSessionEntity) -> Unit)? = null,
     private val onSessionRemoved: ((String) -> Unit)? = null,
+    private val onTransferPathUpdated: ((transferKey: String, localFilePath: String) -> Unit)? = null,
     private val onTransferCompleted: (TransferHistoryEntity) -> Unit
 ) {
 
@@ -263,7 +264,7 @@ class LocalShareServer(
         var safeId = ""
         var receivedBytes = 0L
         var keepPartialForResume = false
-        val startMs = System.currentTimeMillis()
+        var transferStartMs = System.currentTimeMillis()
         var succeeded = false
 
         val adapter = performanceEngine.createTransferSessionAdapter()
@@ -396,6 +397,11 @@ class LocalShareServer(
             val sessionStartBytes = receivedBytes
             val prefixTarget = minOf(totalBytes, PartialTransferMetadata.PREFIX_HASH_MAX_BYTES)
 
+            transferStartMs = System.currentTimeMillis()
+            var speedWindowStartMs = transferStartMs
+            var speedWindowStartBytes = receivedBytes
+            var smoothedSpeedBps = 0L
+
             FileOutputStream(tempPart, verifiedOffset > 0L).use { fos ->
                 while (receivedBytes < totalBytes) {
                     val targetChunk = adapter.activeChunkSizeBytes.coerceIn(32 * 1024, maxBuf.size)
@@ -435,15 +441,32 @@ class LocalShareServer(
                     val now = System.currentTimeMillis()
                     if (now - lastUiUpdate >= 100L || receivedBytes == totalBytes) {
                         lastUiUpdate = now
-                        val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
-                        val speed = ((receivedBytes - sessionStartBytes).coerceAtLeast(0L) / elapsedSec).toLong()
+                        val elapsedSec = ((now - transferStartMs).coerceAtLeast(1L)) / 1000.0
+                        val avgSpeed = ((receivedBytes - sessionStartBytes).coerceAtLeast(0L) / elapsedSec).toLong()
+                        val windowElapsedMs = now - speedWindowStartMs
+                        val instantSpeed = if (windowElapsedMs >= 200L) {
+                            val windowBytes = (receivedBytes - speedWindowStartBytes).coerceAtLeast(0L)
+                            val bps = ((windowBytes * 1000.0) / windowElapsedMs.toDouble()).toLong()
+                            if (windowElapsedMs >= 1000L) {
+                                speedWindowStartMs = now
+                                speedWindowStartBytes = receivedBytes
+                            }
+                            bps
+                        } else {
+                            avgSpeed
+                        }
+                        smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
+                            instantSpeed.coerceAtLeast(avgSpeed)
+                        } else {
+                            ((smoothedSpeedBps * 6L + instantSpeed * 4L) / 10L).coerceAtLeast(1L)
+                        }
                         _activeReceive.value = ActiveTransferState(
                             fileName = fileName,
                             peerName = senderName,
                             direction = TransferDirection.RECEIVED,
                             transferredBytes = receivedBytes,
                             totalBytes = totalBytes,
-                            speedBytesPerSec = speed,
+                            speedBytesPerSec = smoothedSpeedBps,
                             isTurbo = isTurboMode(),
                             chunkSizeKb = adapter.activePlan.chunkSizeKb,
                             integrityLabel = adapter.activePlan.integrityMode,
@@ -503,20 +526,16 @@ class LocalShareServer(
                 succeeded = true
                 writeLine(output, "DONE")
 
-                val savedLocation = NetworkUtils.exportToSaveDestination(
-                    context = context,
-                    sourceFile = finalFile,
-                    displayName = fileName,
-                    mimeType = mimeType,
-                    customTreeUriString = getSaveFolderUri()
-                )
-                val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+                val elapsedSec = ((System.currentTimeMillis() - transferStartMs).coerceAtLeast(1L)) / 1000.0
                 val sessionTransferred = (receivedBytes - sessionStartBytes).coerceAtLeast(0L)
                 val avgSpeed = (sessionTransferred / elapsedSec).toLong()
                 val protoLabel = buildString {
                     append(if (isTurboMode()) "TCP Auto" else "TCP")
                     if (sha256Enabled) append(" • SHA-256")
                 }
+                val transferKey = "recv:$safeId:$totalBytes"
+
+                // Record completion immediately at 100% so History updates instantly without waiting for export
                 onTransferCompleted(
                     TransferHistoryEntity(
                         fileName = fileName,
@@ -527,11 +546,25 @@ class LocalShareServer(
                         peerName = senderName,
                         peerIp = remoteIp,
                         protocol = protoLabel,
-                        localFilePath = savedLocation,
+                        localFilePath = finalFile.absolutePath,
                         mimeType = mimeType,
-                        transferKey = "recv:$safeId:$totalBytes"
+                        transferKey = transferKey
                     )
                 )
+
+                val savedLocation = runCatching {
+                    NetworkUtils.exportToSaveDestination(
+                        context = context,
+                        sourceFile = finalFile,
+                        displayName = fileName,
+                        mimeType = mimeType,
+                        customTreeUriString = getSaveFolderUri()
+                    )
+                }.getOrElse { finalFile.absolutePath }
+
+                if (savedLocation != finalFile.absolutePath) {
+                    onTransferPathUpdated?.invoke(transferKey, savedLocation)
+                }
             } else if (rawTransferId.isNotBlank() && receivedBytes in 1 until totalBytes && tempPart.exists()) {
                 persistPartialMetadata(
                     metaFile = tempMeta,
@@ -1086,12 +1119,14 @@ class LocalShareServer(
                 output.flush()
             }
 
-            if (sentBytes > 0L && (contentLength < 0L || sentBytes >= contentLength) && !isPartial) {
+            val reachedEndOfFile = !isPartial || (totalSize > 0L && startByte + sentBytes >= totalSize)
+            if (sentBytes > 0L && (contentLength < 0L || sentBytes >= contentLength) && reachedEndOfFile) {
                 val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+                val reportedSize = if (totalSize > 0L) totalSize else sentBytes
                 onTransferCompleted(
                     TransferHistoryEntity(
                         fileName = safeDisplayName,
-                        sizeBytes = sentBytes,
+                        sizeBytes = reportedSize,
                         speedBytesPerSec = (sentBytes / sec).toLong(),
                         direction = TransferDirection.SENT.name,
                         status = TransferStatus.DONE.name,
@@ -1100,7 +1135,7 @@ class LocalShareServer(
                         protocol = "HTTP Web",
                         localFilePath = null,
                         mimeType = item.mimeType,
-                        transferKey = "web-dl:${stableShareId(item)}:$startMs"
+                        transferKey = "web-dl:${stableShareId(item)}:$remoteIp:${startMs / 10_000L}"
                     )
                 )
             }
@@ -1195,6 +1230,9 @@ class LocalShareServer(
         var bytesSinceFlush = 0L
         val startMs = System.currentTimeMillis()
         var lastUi = 0L
+        var speedWindowStartMs = startMs
+        var speedWindowStartBytes = 0L
+        var smoothedSpeedBps = 0L
 
         try {
             FileOutputStream(tempFile).use { fos ->
@@ -1217,13 +1255,31 @@ class LocalShareServer(
                     if (now - lastUi >= 100L || received == contentLength) {
                         lastUi = now
                         val sec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
+                        val avgSpeed = (received / sec).toLong()
+                        val windowElapsedMs = now - speedWindowStartMs
+                        val instantSpeed = if (windowElapsedMs >= 200L) {
+                            val windowBytes = (received - speedWindowStartBytes).coerceAtLeast(0L)
+                            val bps = ((windowBytes * 1000.0) / windowElapsedMs.toDouble()).toLong()
+                            if (windowElapsedMs >= 1000L) {
+                                speedWindowStartMs = now
+                                speedWindowStartBytes = received
+                            }
+                            bps
+                        } else {
+                            avgSpeed
+                        }
+                        smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
+                            instantSpeed.coerceAtLeast(avgSpeed)
+                        } else {
+                            ((smoothedSpeedBps * 6L + instantSpeed * 4L) / 10L).coerceAtLeast(1L)
+                        }
                         _activeReceive.value = ActiveTransferState(
                             fileName = fileName,
                             peerName = senderName,
                             direction = TransferDirection.RECEIVED,
                             transferredBytes = received,
                             totalBytes = contentLength,
-                            speedBytesPerSec = (received / sec).toLong(),
+                            speedBytesPerSec = smoothedSpeedBps,
                             isTurbo = isTurboMode(),
                             chunkSizeKb = adapter.activePlan.chunkSizeKb,
                             integrityLabel = "Web"
@@ -1240,14 +1296,9 @@ class LocalShareServer(
                     tempFile.delete()
                 }
                 completed = true
-                val savedLocation = NetworkUtils.exportToSaveDestination(
-                    context = context,
-                    sourceFile = destFile,
-                    displayName = fileName,
-                    mimeType = mimeType,
-                    customTreeUriString = getSaveFolderUri()
-                )
                 val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+                val transferKey = "web-up:$uploadId"
+                // Record completion immediately at 100% so History updates right away
                 onTransferCompleted(
                     TransferHistoryEntity(
                         fileName = fileName,
@@ -1258,11 +1309,23 @@ class LocalShareServer(
                         peerName = senderName,
                         peerIp = remoteIp,
                         protocol = "HTTP Web",
-                        localFilePath = savedLocation,
+                        localFilePath = destFile.absolutePath,
                         mimeType = mimeType,
-                        transferKey = "web-up:$uploadId"
+                        transferKey = transferKey
                     )
                 )
+                val savedLocation = runCatching {
+                    NetworkUtils.exportToSaveDestination(
+                        context = context,
+                        sourceFile = destFile,
+                        displayName = fileName,
+                        mimeType = mimeType,
+                        customTreeUriString = getSaveFolderUri()
+                    )
+                }.getOrElse { destFile.absolutePath }
+                if (savedLocation != destFile.absolutePath) {
+                    onTransferPathUpdated?.invoke(transferKey, savedLocation)
+                }
                 val okJson = JSONObject().apply {
                     put("status", "ok")
                     put("saved", fileName)

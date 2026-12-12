@@ -13,7 +13,6 @@ import androidx.core.content.ContextCompat
  * - Storage selection uses zero-permission SAF (OpenMultipleDocuments / OpenDocumentTree)
  *   and Android Photo Picker (PickMultipleVisualMedia), so broad storage permissions are never required.
  * - POST_NOTIFICATIONS is only a runtime permission on Android 13+ (API 33+).
- * - CAMERA is optional and only requested on-demand when scanning QR codes.
  */
 object AndroidPermissionHelper {
 
@@ -30,13 +29,6 @@ object AndroidPermissionHelper {
         return ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.POST_NOTIFICATIONS
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-
-    fun hasCameraPermission(context: Context): Boolean {
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
     }
 

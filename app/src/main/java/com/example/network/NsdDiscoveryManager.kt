@@ -4,10 +4,12 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import com.example.model.NearbyDevice
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.net.Inet4Address
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -25,8 +27,11 @@ class NsdDiscoveryManager(context: Context) {
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
     private var multicastLock: WifiManager.MulticastLock? = null
+    @Volatile
     private var registrationListener: NsdManager.RegistrationListener? = null
+    @Volatile
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    @Volatile
     private var registeredServiceName: String? = null
 
     private val resolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
@@ -106,10 +111,12 @@ class NsdDiscoveryManager(context: Context) {
 
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {
+                if (discoveryListener !== this) return
                 _isScanning.value = true
             }
 
             override fun onServiceFound(service: NsdServiceInfo) {
+                if (discoveryListener !== this) return
                 if (!service.serviceType.trimEnd('.').equals(SERVICE_TYPE.trimEnd('.'), ignoreCase = true)) return
                 if (service.serviceName == registeredServiceName) return
                 resolveQueue.offer(service)
@@ -117,17 +124,23 @@ class NsdDiscoveryManager(context: Context) {
             }
 
             override fun onServiceLost(service: NsdServiceInfo) {
+                if (discoveryListener !== this) return
                 _discoveredDevices.value = _discoveredDevices.value.filterNot {
                     it.id == service.serviceName
                 }
             }
 
             override fun onDiscoveryStopped(serviceType: String) {
-                _isScanning.value = false
+                if (discoveryListener === this) {
+                    _isScanning.value = false
+                }
             }
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                _isScanning.value = false
+                if (discoveryListener === this) {
+                    _isScanning.value = false
+                    discoveryListener = null
+                }
                 try {
                     manager.stopServiceDiscovery(this)
                 } catch (_: Exception) {
@@ -135,7 +148,9 @@ class NsdDiscoveryManager(context: Context) {
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                _isScanning.value = false
+                if (discoveryListener === this) {
+                    _isScanning.value = false
+                }
             }
         }
 
@@ -167,7 +182,8 @@ class NsdDiscoveryManager(context: Context) {
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
                     try {
-                        val hostIp = serviceInfo.host?.hostAddress
+                        if (discoveryListener == null) return
+                        val hostIp = extractPreferredIpv4(serviceInfo)
                         val localIps = NetworkUtils.getAllLocalIpv4Addresses()
                         if (!hostIp.isNullOrBlank() &&
                             hostIp !in localIps &&
@@ -196,13 +212,26 @@ class NsdDiscoveryManager(context: Context) {
                         }
                     } finally {
                         isResolving.set(false)
-                        drainResolveQueue()
+                        if (discoveryListener != null) {
+                            drainResolveQueue()
+                        }
                     }
                 }
             })
         } catch (_: Exception) {
             isResolving.set(false)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractPreferredIpv4(serviceInfo: NsdServiceInfo): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val v4 = serviceInfo.hostAddresses
+                .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                ?.hostAddress
+            if (!v4.isNullOrBlank()) return v4
+        }
+        return serviceInfo.host?.hostAddress
     }
 
     fun stopDiscovery() {

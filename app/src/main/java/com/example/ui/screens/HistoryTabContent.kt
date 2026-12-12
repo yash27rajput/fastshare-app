@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Spacer
@@ -74,7 +76,12 @@ fun HistoryTabContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 val chipColors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = fastShareColors.pill,
                     selectedLabelColor = fastShareColors.onPill,
@@ -220,7 +227,7 @@ private fun TransferHistoryRow(
     }
 
     val speedPart = if (entry.speedBytesPerSec > 0L) {
-        " • ${FormatUtils.formatSpeed(entry.speedBytesPerSec)}"
+        " • ${FormatUtils.formatSpeed(entry.speedBytesPerSec)} • ${FormatUtils.formatSpeedPerMinute(entry.speedBytesPerSec)}"
     } else {
         ""
     }
@@ -272,7 +279,7 @@ private fun TransferHistoryRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${entry.peerName} • ${entry.protocol}",
+                    text = entry.peerName,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Normal),
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                     maxLines = 1,

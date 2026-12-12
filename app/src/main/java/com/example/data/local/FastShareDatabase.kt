@@ -22,9 +22,21 @@ abstract class FastShareDatabase : RoomDatabase() {
 
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL(
-                    "ALTER TABLE transfer_history ADD COLUMN transferKey TEXT NOT NULL DEFAULT ''"
-                )
+                var hasTransferKey = false
+                db.query("PRAGMA table_info(`transfer_history`)").use { cursor ->
+                    val nameIdx = cursor.getColumnIndex("name")
+                    while (cursor.moveToNext()) {
+                        if (nameIdx >= 0 && cursor.getString(nameIdx) == "transferKey") {
+                            hasTransferKey = true
+                            break
+                        }
+                    }
+                }
+                if (!hasTransferKey) {
+                    db.execSQL(
+                        "ALTER TABLE transfer_history ADD COLUMN transferKey TEXT NOT NULL DEFAULT ''"
+                    )
+                }
                 db.execSQL(
                     "CREATE INDEX IF NOT EXISTS `index_transfer_history_transferKey` ON `transfer_history` (`transferKey`)"
                 )
