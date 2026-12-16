@@ -130,7 +130,12 @@ fun HistoryTabContent(
 
         FastShareCard(modifier = Modifier.testTag("recent_transfers_card")) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionLabel(text = strings.recentTransfersTitle)
+                val headerTitle = if (filtered.isEmpty()) {
+                    strings.recentTransfersTitle
+                } else {
+                    "${strings.recentTransfersTitle} (${filtered.size})"
+                }
+                SectionLabel(text = headerTitle)
 
                 if (filtered.isEmpty()) {
                     Column(

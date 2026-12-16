@@ -26,9 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -36,9 +34,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -46,7 +49,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.ActiveTransferState
 import com.example.model.FastShareStrings
@@ -85,6 +87,7 @@ fun ReceiveTabContent(
     modifier: Modifier = Modifier
 ) {
     val fastShareColors = LocalFastShareColors.current
+    var showBrowserShare by rememberSaveable { mutableStateOf(false) }
 
     val alertsBlock: @Composable () -> Unit = {
         Column(
@@ -129,25 +132,88 @@ fun ReceiveTabContent(
             localIp = localIp,
             connectivityStatus = connectivityStatus,
             strings = strings,
-            sessionPin = sessionPin,
             isReceivingActive = isReceivingActive,
-            onToggleReceiving = onToggleReceiving,
-            onRegeneratePin = onRegeneratePin
+            onToggleReceiving = onToggleReceiving
         )
     }
 
     val browserCard: @Composable () -> Unit = {
         if (localIp != null) {
-            TwoWayWebShareCard(
-                strings = strings,
-                localIp = localIp,
-                httpPort = httpPort,
-                sessionPin = sessionPin,
-                isServerActive = isReceivingActive,
-                sharedFilesCount = sharedFilesCount,
-                onCopyWebUrl = onCopyWebUrl,
-                onToggleServer = onToggleReceiving
-            )
+            if (isExpanded || showBrowserShare) {
+                TwoWayWebShareCard(
+                    strings = strings,
+                    localIp = localIp,
+                    httpPort = httpPort,
+                    sessionPin = sessionPin,
+                    isServerActive = isReceivingActive,
+                    sharedFilesCount = sharedFilesCount,
+                    onCopyWebUrl = onCopyWebUrl,
+                    onToggleServer = onToggleReceiving,
+                    onRegeneratePin = onRegeneratePin
+                )
+            } else {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(22.dp))
+                        .clickable { showBrowserShare = true }
+                        .testTag("expand_receive_browser_share_card"),
+                    shape = RoundedCornerShape(22.dp),
+                    color = fastShareColors.card,
+                    border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
+                    shadowElevation = fastShareColors.cardShadowElevation
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(fastShareColors.cardHigh),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = FastShareIcons.Language,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.browserShareTitle,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = strings.browserShareHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = fastShareColors.pill
+                        ) {
+                            Text(
+                                text = strings.openLinkChip,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = fastShareColors.onPill,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
         } else if (isExpanded) {
             FastShareCard {
                 Column(
@@ -213,16 +279,14 @@ private fun ReceiveHeroCard(
     localIp: String?,
     connectivityStatus: NetworkConnectivityStatus,
     strings: FastShareStrings,
-    sessionPin: String,
     isReceivingActive: Boolean,
-    onToggleReceiving: () -> Unit,
-    onRegeneratePin: () -> Unit
+    onToggleReceiving: () -> Unit
 ) {
     val fastShareColors = LocalFastShareColors.current
     val primaryColor = MaterialTheme.colorScheme.primary
     val statusSubtext = when {
         !isReceivingActive -> strings.statusPausedShort
-        localIp != null -> "${strings.statusReadyShort} • $localIp"
+        localIp != null -> strings.statusReadyShort
         connectivityStatus.isHotspotActive -> strings.hotspotActiveNotice
         else -> strings.wifiNotConnectedNotice
     }
@@ -231,9 +295,9 @@ private fun ReceiveHeroCard(
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
-            // Top device identity + simple On/Pause pill
+            // Clean device identity header + compact On/Pause pill
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -322,17 +386,17 @@ private fun ReceiveHeroCard(
                 }
             }
 
-            HorizontalDivider(color = fastShareColors.innerOutline)
-
-            // Compact live radar + big clear 4-digit PIN
+            // Minimalist, airy pulsing radar hero (zero PIN clutter)
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(68.dp)
+                        .size(96.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onToggleReceiving)
                         .testTag("toggle_receive_emblem"),
@@ -341,19 +405,19 @@ private fun ReceiveHeroCard(
                     if (isReceivingActive) {
                         val infiniteTransition = rememberInfiniteTransition(label = "radarPulse")
                         val pulseScale by infiniteTransition.animateFloat(
-                            initialValue = 0.65f,
-                            targetValue = 1.32f,
+                            initialValue = 0.58f,
+                            targetValue = 1.0f,
                             animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+                                animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
                                 repeatMode = RepeatMode.Restart
                             ),
                             label = "pulseScale"
                         )
                         val pulseAlpha by infiniteTransition.animateFloat(
-                            initialValue = 0.45f,
+                            initialValue = 0.42f,
                             targetValue = 0f,
                             animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+                                animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
                                 repeatMode = RepeatMode.Restart
                             ),
                             label = "pulseAlpha"
@@ -361,19 +425,30 @@ private fun ReceiveHeroCard(
                         Canvas(modifier = Modifier.matchParentSize()) {
                             val maxRadius = size.minDimension / 2f
                             drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        primaryColor.copy(alpha = 0.20f),
+                                        primaryColor.copy(alpha = 0.05f),
+                                        Color.Transparent
+                                    ),
+                                    radius = maxRadius
+                                ),
+                                radius = maxRadius
+                            )
+                            drawCircle(
                                 color = primaryColor.copy(alpha = pulseAlpha),
-                                radius = (maxRadius * pulseScale).coerceAtMost(maxRadius),
+                                radius = maxRadius * pulseScale,
                                 style = Stroke(width = 2.dp.toPx())
                             )
                             drawCircle(
                                 color = primaryColor.copy(alpha = 0.14f),
-                                radius = maxRadius * 0.68f
+                                radius = maxRadius * 0.56f
                             )
                         }
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(50.dp)
+                                .size(64.dp)
                                 .clip(CircleShape)
                                 .background(fastShareColors.cardHigh)
                         )
@@ -383,64 +458,32 @@ private fun ReceiveHeroCard(
                         imageVector = FastShareIcons.DownloadForOffline,
                         contentDescription = stringResource(R.string.cd_receive_ready),
                         tint = if (isReceivingActive) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(30.dp)
+                        modifier = Modifier.size(34.dp)
                     )
                 }
 
                 Text(
                     text = if (isReceivingActive) strings.readyToReceive else strings.receivingPaused,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.Center
                 )
 
-                // Large, unmistakable PIN pill
-                Surface(
-                    shape = CircleShape,
-                    color = fastShareColors.cardHigh,
-                    border = BorderStroke(1.dp, fastShareColors.innerOutline)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(start = 20.dp, end = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                if (isReceivingActive && !localIp.isNullOrBlank()) {
+                    Surface(
+                        shape = CircleShape,
+                        color = fastShareColors.cardHigh,
+                        border = BorderStroke(1.dp, fastShareColors.innerOutline)
                     ) {
                         Text(
-                            text = "${strings.pinPrefix}  ",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = sessionPin,
-                            style = MaterialTheme.typography.headlineSmall.copy(
+                            text = localIp,
+                            style = MaterialTheme.typography.labelMedium.copy(
                                 fontFamily = MonoFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 3.sp
+                                fontWeight = FontWeight.Medium
                             ),
-                            color = primaryColor
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        IconButton(
-                            onClick = onRegeneratePin,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("refresh_pin_button")
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(CircleShape)
-                                    .background(primaryColor.copy(alpha = 0.12f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = FastShareIcons.Refresh,
-                                    contentDescription = stringResource(R.string.cd_refresh_pin),
-                                    tint = primaryColor,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -609,8 +652,13 @@ private fun IncomingRequestCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+                val subtitle = if (request.batchTotal > 1) {
+                    "${request.senderName} • ${request.batchTotal} ${strings.filesIncomingSuffix} • ${FormatUtils.formatFileSize(request.batchTotalBytes)}"
+                } else {
+                    "${request.senderName} • ${FormatUtils.formatFileSize(request.sizeBytes)}"
+                }
                 Text(
-                    text = "${request.senderName} • ${FormatUtils.formatFileSize(request.sizeBytes)}",
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = fastShareColors.onPill.copy(alpha = 0.85f)
                 )

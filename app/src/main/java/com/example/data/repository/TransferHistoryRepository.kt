@@ -30,6 +30,7 @@ class TransferHistoryRepository(
                     // Replace/update the existing record for the same transferKey rather than duplicating
                     return@withLock dao.insert(entry.copy(id = existing.id))
                 }
+                return@withLock dao.insert(entry)
             }
 
             val since = (entry.timestamp - DEDUP_WINDOW_MS).coerceAtLeast(0L)

@@ -20,13 +20,13 @@ val DarkSuccess = Color(0xFF81C995)
 val DarkError = Color(0xFFF2B8B5)
 val DarkOnError = Color(0xFF601410)
 
-// Light theme palette — crisp, high-contrast dark charcoal card borders for premium feel
-val LightBg = Color(0xFFF2F4F8)
+// Light theme palette — crisp, airy hairline borders for an ultra-clean minimal feel
+val LightBg = Color(0xFFF5F7FA)
 val LightSurface = Color(0xFFFFFFFF)
 val LightCard = Color(0xFFFFFFFF)
-val LightCardHigh = Color(0xFFF3F6FA)
-val LightCardBorder = Color(0x3D111318)       // Crisp dark charcoal-black premium border
-val LightInnerBorder = Color(0x26111318)      // Subtle dark inner row border
+val LightCardHigh = Color(0xFFF4F6FA)
+val LightCardBorder = Color(0x17111318)       // Soft hairline border
+val LightInnerBorder = Color(0x10111318)      // Ultra-subtle inner row border
 val LightOutlineStrong = Color(0xFF3E424A)
 val LightText = Color(0xFF14171D)
 val LightMuted = Color(0xFF474C56)

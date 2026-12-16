@@ -72,7 +72,9 @@ data class IncomingTransferRequest(
     val senderIp: String,
     val fileName: String,
     val sizeBytes: Long,
-    val protocol: String
+    val protocol: String,
+    val batchTotal: Int = 1,
+    val batchTotalBytes: Long = sizeBytes
 )
 
 data class ActiveTransferState(
@@ -85,7 +87,9 @@ data class ActiveTransferState(
     val isTurbo: Boolean,
     val chunkSizeKb: Int = 256,
     val integrityLabel: String = "SHA-256",
-    val isResuming: Boolean = false
+    val isResuming: Boolean = false,
+    val currentFileIndex: Int = 1,
+    val totalFiles: Int = 1
 ) {
     val progress: Float
         get() = if (totalBytes > 0L) (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
@@ -97,6 +101,27 @@ data class ActiveTransferState(
             if (remainingBytes == 0L) return 0L
             return ((remainingBytes + speedBytesPerSec - 1L) / speedBytesPerSec).coerceAtLeast(1L)
         }
+}
+
+data class CompletedTransferFile(
+    val fileName: String,
+    val sizeBytes: Long,
+    val status: TransferStatus,
+    val localFilePath: String? = null
+)
+
+data class TransferCompleteSummary(
+    val direction: TransferDirection,
+    val peerName: String,
+    val files: List<CompletedTransferFile>,
+    val totalBytes: Long,
+    val averageSpeedBytesPerSec: Long = 0L
+) {
+    val succeededCount: Int
+        get() = files.count { it.status == TransferStatus.DONE }
+
+    val failedCount: Int
+        get() = files.count { it.status != TransferStatus.DONE }
 }
 
 object FormatUtils {

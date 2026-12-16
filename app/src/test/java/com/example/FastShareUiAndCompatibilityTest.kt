@@ -1,9 +1,12 @@
 package com.example
 
 import android.app.Application
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Looper
+import java.io.File
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
@@ -22,15 +25,18 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.TransferHistoryEntity
 import com.example.model.ActiveTransferState
 import com.example.model.AppLanguage
+import com.example.model.CompletedTransferFile
 import com.example.model.HistoryFilter
 import com.example.model.NearbyDevice
 import com.example.model.ShareTab
 import com.example.model.ThemeMode
+import com.example.model.TransferCompleteSummary
 import com.example.model.TransferDirection
 import com.example.model.TransferStatus
 import com.example.model.UserSettings
 import com.example.model.stringsFor
 import com.example.network.NetworkConnectivityStatus
+import com.example.network.NetworkUtils
 import com.example.service.TransferForegroundService
 import com.example.ui.components.ActiveTransferBanner
 import com.example.ui.components.FastShareNavigationRail
@@ -38,6 +44,7 @@ import com.example.ui.components.FastShareTopBar
 import com.example.ui.components.FloatingCurvedNavDock
 import com.example.ui.components.ManualConnectDialog
 import com.example.ui.components.SettingsModalDialog
+import com.example.ui.components.TransferCompleteDialog
 import com.example.ui.screens.HistoryTabContent
 import com.example.ui.screens.ReceiveTabContent
 import com.example.ui.screens.SendTabContent
@@ -63,7 +70,7 @@ class FastShareUiAndCompatibilityTest {
     val composeTestRule = createComposeRule()
 
     @Test
-    fun `receive tab renders cleanly on compact layout with pin, web share, and no QR actions`() {
+    fun `receive tab renders cleanly on compact layout with pin hidden by default and no QR actions`() {
         var pinRefreshed = false
         var toggled = false
         val guStrings = stringsFor(AppLanguage.GUJARATI)
@@ -106,11 +113,29 @@ class FastShareUiAndCompatibilityTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("ready_to_receive_card").assertIsDisplayed()
-        composeTestRule.onNodeWithText("4829").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("refresh_pin_button").performClick()
+        // PIN must be completely hidden from the clean Receive UI by default
+        assertTrue(
+            composeTestRule.onAllNodesWithText("4829", substring = true)
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
         composeTestRule.onNodeWithTag("receive_status_toggle_pill").performClick()
 
+        // Expand collapsible Browser / PC card — PIN stays hidden until explicitly revealed
+        composeTestRule.onNodeWithTag("expand_receive_browser_share_card").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("web_share_copy_pill").performScrollTo().assertIsDisplayed()
+        assertTrue(
+            composeTestRule.onAllNodesWithText("4829", substring = true)
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+
+        // Tapping Web code toggle reveals PIN and allows rotation
+        composeTestRule.onNodeWithTag("toggle_web_pin_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("4829").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("refresh_pin_button").performScrollTo().performClick()
 
         // Confirm QR code option is completely absent
         assertTrue(
@@ -306,10 +331,10 @@ class FastShareUiAndCompatibilityTest {
     }
 
     @Test
-    fun `manual connect dialog submits IP, port, and 4-digit PIN cleanly`() {
+    fun `manual connect dialog submits IP and port cleanly without PIN input`() {
         var submittedIp = ""
         var submittedPort = ""
-        var submittedPin = ""
+        var submittedPin = "initial"
 
         composeTestRule.setContent {
             FastShareTheme(darkTheme = false, isGujarati = false) {
@@ -328,13 +353,12 @@ class FastShareUiAndCompatibilityTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("manual_ip_input").performTextInput("192.168.43.1")
-        composeTestRule.onNodeWithTag("manual_pin_input").performTextInput("9876")
         composeTestRule.onNodeWithTag("manual_connect_submit_button").performClick()
         composeTestRule.waitForIdle()
 
         assertEquals("192.168.43.1", submittedIp)
         assertEquals("9090", submittedPort)
-        assertEquals("9876", submittedPin)
+        assertEquals("", submittedPin)
     }
 
     @Test
@@ -462,5 +486,141 @@ class FastShareUiAndCompatibilityTest {
             onClearedMethod.isAccessible = true
             onClearedMethod.invoke(vm)
         }
+    }
+
+    @Test
+    fun `exact original filenames and mime types are preserved without mangling`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = File(context.cacheDir, "name_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val gujaratiPhoto = File(tempDir, "દિવાળી ફોટો 2026.jpg").apply { writeBytes(ByteArray(128)) }
+            val resolvedPhoto = NetworkUtils.resolveSelectedFile(context, Uri.fromFile(gujaratiPhoto))
+            assertTrue(resolvedPhoto != null)
+            assertEquals("દિવાળી ફોટો 2026.jpg", resolvedPhoto!!.displayName)
+            assertEquals(128L, resolvedPhoto.sizeBytes)
+
+            val apkFile = File(tempDir, "MyApp_v2.1 (Release).apk").apply { writeBytes(ByteArray(256)) }
+            val resolvedApk = NetworkUtils.resolveSelectedFile(context, Uri.fromFile(apkFile))
+            assertTrue(resolvedApk != null)
+            assertEquals("MyApp_v2.1 (Release).apk", resolvedApk!!.displayName)
+            assertEquals("application/vnd.android.package-archive", resolvedApk.mimeType)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `external android share sheet intents extract single and multiple uris and switch to send tab`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val tempDir = File(app.cacheDir, "share_intent_test_${System.nanoTime()}").apply { mkdirs() }
+        val f1 = File(tempDir, "Vacation_Video.mp4").apply { writeBytes(ByteArray(512)) }
+        val f2 = File(tempDir, "Invoice_2026.pdf").apply { writeBytes(ByteArray(256)) }
+        val u1 = Uri.fromFile(f1)
+        val u2 = Uri.fromFile(f2)
+
+        val singleIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, u1)
+        }
+        assertEquals(listOf(u1), MainActivity.extractSharedUris(singleIntent))
+
+        val multiIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, arrayListOf(u1, u2))
+        }
+        assertEquals(listOf(u1, u2), MainActivity.extractSharedUris(multiIntent))
+
+        val clipOnlyIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "*/*"
+            clipData = ClipData.newRawUri("shared", u2)
+        }
+        assertEquals(listOf(u2), MainActivity.extractSharedUris(clipOnlyIntent))
+
+        val vm = FastShareViewModel(app)
+        try {
+            vm.onExternalFilesShared(listOf(u1, u2))
+            assertEquals(ShareTab.SEND, vm.selectedTab.value)
+        } finally {
+            val onClearedMethod = androidx.lifecycle.ViewModel::class.java.getDeclaredMethod("onCleared")
+            onClearedMethod.isAccessible = true
+            onClearedMethod.invoke(vm)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `active transfer banner displays sequential 1-by-1 file queue badge for multi-file transfers`() {
+        val guStrings = stringsFor(AppLanguage.GUJARATI)
+        val multiTransfer = ActiveTransferState(
+            fileName = "vacation_3.jpg",
+            peerName = "Pixel 9",
+            direction = TransferDirection.SENT,
+            transferredBytes = 2L * 1024L * 1024L,
+            totalBytes = 4L * 1024L * 1024L,
+            speedBytesPerSec = 5L * 1024L * 1024L,
+            isTurbo = true,
+            currentFileIndex = 3,
+            totalFiles = 5
+        )
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = true) {
+                ActiveTransferBanner(
+                    transfer = multiTransfer,
+                    strings = guStrings,
+                    onCancel = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("active_transfer_queue_badge").assertIsDisplayed()
+        composeTestRule.onNodeWithText("ફાઇલ 3/5").assertIsDisplayed()
+        composeTestRule.onNodeWithText("vacation_3.jpg").assertIsDisplayed()
+    }
+
+    @Test
+    fun `transfer complete popup dialog shows all transferred files and triggers history and done actions`() {
+        var viewedHistory = false
+        var dismissed = false
+        val guStrings = stringsFor(AppLanguage.GUJARATI)
+        val completedFiles = listOf(
+            CompletedTransferFile("photo_01.jpg", 1_048_576L, TransferStatus.DONE),
+            CompletedTransferFile("photo_02.jpg", 2_097_152L, TransferStatus.DONE),
+            CompletedTransferFile("report_03.pdf", 524_288L, TransferStatus.DONE),
+            CompletedTransferFile("song_04.mp3", 3_145_728L, TransferStatus.DONE),
+            CompletedTransferFile("clip_05.mp4", 4_194_304L, TransferStatus.DONE)
+        )
+        val summary = TransferCompleteSummary(
+            direction = TransferDirection.SENT,
+            peerName = "Samsung S24",
+            files = completedFiles,
+            totalBytes = completedFiles.sumOf { it.sizeBytes },
+            averageSpeedBytesPerSec = 8L * 1024L * 1024L
+        )
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = true) {
+                TransferCompleteDialog(
+                    summary = summary,
+                    strings = guStrings,
+                    onViewHistory = { viewedHistory = true },
+                    onDismiss = { dismissed = true }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("transfer_complete_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithText("ટ્રાન્સફર પૂર્ણ થયું").assertIsDisplayed()
+        composeTestRule.onNodeWithText("1. photo_01.jpg").assertIsDisplayed()
+        composeTestRule.onNodeWithText("5. clip_05.mp4").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("transfer_complete_view_history_button").performClick()
+        composeTestRule.onNodeWithTag("transfer_complete_done_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertTrue(viewedHistory)
+        assertTrue(dismissed)
     }
 }

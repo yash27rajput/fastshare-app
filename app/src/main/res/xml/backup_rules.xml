@@ -1,13 +1,14 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Auto Backup rules for Android 7.0 (API 24) through Android 11 (API 30).
+   Strict allowlist mode: specifying <include> automatically excludes every other
+   file, directory, database, shared preference, and external path.
+   - Included: non-sensitive UI preferences (datastore/fast_share_settings.preferences_pb)
+   - Excluded by allowlist: databases (peer IPs, transfer history, resume sessions),
+     ReceivedFiles/, ReceivedFiles/.partial/, caches, sharedpref, external storage.
+   - PINs and Web session tokens live exclusively in RAM and are never persisted.
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="file" path="datastore/fast_share_settings.preferences_pb" />
 </full-backup-content>
+

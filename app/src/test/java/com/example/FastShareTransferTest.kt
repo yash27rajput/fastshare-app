@@ -2,15 +2,19 @@ package com.example
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.FastShareDatabase
 import com.example.data.local.TransferHistoryEntity
 import com.example.data.local.TransferSessionEntity
+import com.example.data.repository.TransferHistoryRepository
 import com.example.model.SelectedFileItem
 import com.example.model.TransferStatus
 import com.example.network.LocalShareClient
 import com.example.network.LocalShareServer
 import com.example.network.NetworkUtils
 import com.example.network.PartialTransferMetadata
+import com.example.network.TransferBatchCompletion
 import com.example.optimization.DeviceCapabilityDetector
 import com.example.optimization.SmartPerformanceEngine
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -479,4 +484,321 @@ class FastShareTransferTest {
         assertEquals("report_1.pdf", second.name)
         assertEquals("original", first.readText())
     }
+
+    @Test
+    fun `direct peer tcp transfer succeeds without entering a pin`() = runBlocking {
+        val completedLatch = CountDownLatch(1)
+        val completedEntries = CopyOnWriteArrayList<TransferHistoryEntity>()
+
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "8392" },
+            getDeviceName = { "NearbyPhone" },
+            isAutoAccept = { true },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            onTransferCompleted = { entity ->
+                completedEntries.add(entity)
+                completedLatch.countDown()
+            }
+        )
+        server = srv
+        val (tcpPort, _) = srv.start()
+        assertTrue(tcpPort > 0)
+
+        val srcFile = createTestFile("direct_no_pin.bin", 96 * 1024, seed = 42)
+        val item = SelectedFileItem(
+            uri = Uri.fromFile(srcFile),
+            displayName = srcFile.name,
+            sizeBytes = srcFile.length(),
+            mimeType = "application/octet-stream"
+        )
+
+        val client = LocalShareClient(context, engine)
+        val result = client.sendFile(
+            file = item,
+            targetIp = "127.0.0.1",
+            targetPort = tcpPort,
+            targetName = "NearbyPhone",
+            pin = "",
+            senderName = "SenderPhone",
+            turboMode = true,
+            onProgress = {}
+        )
+
+        assertEquals(TransferStatus.DONE, result.status)
+        assertEquals(srcFile.length(), result.bytesTransferred)
+        assertTrue(completedLatch.await(5, TimeUnit.SECONDS))
+        assertEquals(1, completedEntries.size)
+        assertEquals(TransferStatus.DONE.name, completedEntries.first().status)
+    }
+
+    @Test
+    fun `partial resume verifies tail sha256 beyond prefix and trims unverified trailing bytes`() {
+        val partialDir = File(tempSourceDir, "partial_tail_check").apply { mkdirs() }
+        val safeId = "tail_check_1"
+        val partFile = PartialTransferMetadata.partFileFor(partialDir, safeId)
+        val metaFile = PartialTransferMetadata.metaFileFor(partialDir, safeId)
+
+        val verifiedLen = 384L * 1024L // Exceeds 256 KB prefix window
+        val original = ByteArray(verifiedLen.toInt()) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+        partFile.writeBytes(original)
+
+        val (prefixBytes, prefixHash) = PartialTransferMetadata.computePrefixSha256(partFile)
+        val tailHash = PartialTransferMetadata.computeTailSha256(partFile, verifiedLen)
+        assertNotNull(tailHash)
+
+        PartialTransferMetadata.writeMetadata(
+            metaFile = metaFile,
+            transferId = safeId,
+            fileName = "big_archive.tar",
+            sizeBytes = 1024L * 1024L,
+            prefixBytes = prefixBytes,
+            prefixSha256 = prefixHash,
+            verifiedBytes = verifiedLen,
+            tailOffset = tailHash!!.offset,
+            tailBytes = tailHash.length,
+            tailSha256 = tailHash.sha256
+        )
+
+        // 1. Exact verified file resumes at verifiedLen
+        assertEquals(
+            verifiedLen,
+            PartialTransferMetadata.validatePartialForResume(partialDir, safeId, "big_archive.tar", 1024L * 1024L)
+        )
+
+        // 2. Unverified trailing bytes appended after checkpoint are truncated cleanly back to verifiedLen
+        partFile.appendBytes(ByteArray(4096) { 0x5A.toByte() })
+        assertEquals(verifiedLen + 4096L, partFile.length())
+        assertEquals(
+            verifiedLen,
+            PartialTransferMetadata.validatePartialForResume(partialDir, safeId, "big_archive.tar", 1024L * 1024L)
+        )
+        assertEquals(verifiedLen, partFile.length())
+
+        // 3. Corruption inside the tail (beyond 256 KB prefix) must be caught and rejected
+        val corrupted = original.copyOf()
+        corrupted[corrupted.size - 10] = (corrupted[corrupted.size - 10].toInt() xor 0xFF).toByte()
+        partFile.writeBytes(corrupted)
+        assertEquals(
+            0L,
+            PartialTransferMetadata.validatePartialForResume(partialDir, safeId, "big_archive.tar", 1024L * 1024L)
+        )
+    }
+
+    @Test
+    fun `zero byte and multi file tcp transfers preserve filenames and avoid overwriting duplicates`() = runBlocking {
+        val completedLatch = CountDownLatch(3)
+        val completedEntries = CopyOnWriteArrayList<TransferHistoryEntity>()
+
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "4455" },
+            getDeviceName = { "MultiReceiver" },
+            isAutoAccept = { true },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            onTransferCompleted = { entity ->
+                completedEntries.add(entity)
+                completedLatch.countDown()
+            }
+        )
+        server = srv
+        val (tcpPort, _) = srv.start()
+
+        val emptyFile = createTestFile("empty_notes.txt", 0)
+        val doc1 = createTestFile("invoice.pdf", 32 * 1024, seed = 11)
+        val doc2 = createTestFile("clip.mp4", 48 * 1024, seed = 23)
+        val client = LocalShareClient(context, engine)
+
+        listOf(emptyFile, doc1, doc2).forEach { src ->
+            val res = client.sendFile(
+                file = SelectedFileItem(
+                    uri = Uri.fromFile(src),
+                    displayName = src.name,
+                    sizeBytes = src.length(),
+                    mimeType = "application/octet-stream"
+                ),
+                targetIp = "127.0.0.1",
+                targetPort = tcpPort,
+                targetName = "MultiReceiver",
+                pin = "",
+                senderName = "MultiSender",
+                turboMode = true,
+                onProgress = {}
+            )
+            assertEquals("Transfer failed for ${src.name}: ${res.errorReason}", TransferStatus.DONE, res.status)
+            assertEquals(src.length(), res.bytesTransferred)
+        }
+
+        assertTrue(completedLatch.await(5, TimeUnit.SECONDS))
+        assertEquals(3, completedEntries.size)
+        assertEquals(setOf("empty_notes.txt", "invoice.pdf", "clip.mp4"), completedEntries.map { it.fileName }.toSet())
+    }
+
+    @Test
+    fun `stalled unauthenticated tcp connection does not block valid incoming file transfer`() = runBlocking {
+        val completedLatch = CountDownLatch(1)
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "6789" },
+            getDeviceName = { "ProtectedReceiver" },
+            isAutoAccept = { true },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            onTransferCompleted = { completedLatch.countDown() }
+        )
+        server = srv
+        val (tcpPort, _) = srv.start()
+
+        // Hold open an idle/stalled socket that never sends protocol headers (Slowloris probe)
+        Socket("127.0.0.1", tcpPort).use { stalledSocket ->
+            assertTrue(stalledSocket.isConnected)
+            delay(100L)
+
+            // A legitimate transfer arriving concurrently MUST still complete immediately
+            val srcFile = createTestFile("priority_doc.bin", 32 * 1024, seed = 9)
+            val client = LocalShareClient(context, engine)
+            val res = client.sendFile(
+                file = SelectedFileItem(
+                    uri = Uri.fromFile(srcFile),
+                    displayName = srcFile.name,
+                    sizeBytes = srcFile.length(),
+                    mimeType = "application/octet-stream"
+                ),
+                targetIp = "127.0.0.1",
+                targetPort = tcpPort,
+                targetName = "ProtectedReceiver",
+                pin = "6789",
+                senderName = "ValidSender",
+                turboMode = true,
+                onProgress = {}
+            )
+            assertEquals(TransferStatus.DONE, res.status)
+            assertTrue(completedLatch.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun `five file batch transfers sequentially 1-by-1 with single manual approval and records all 5 files completely`() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, FastShareDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val repo = TransferHistoryRepository(db.transferHistoryDao(), db.transferSessionDao())
+        val completedLatch = CountDownLatch(5)
+        val batchCompletions = CopyOnWriteArrayList<TransferBatchCompletion>()
+        val approvalPromptCount = AtomicInteger(0)
+
+        try {
+            val srv = LocalShareServer(
+                context = context,
+                scope = serverScope,
+                performanceEngine = engine,
+                getPin = { "9182" },
+                getDeviceName = { "BatchReceiver" },
+                isAutoAccept = { false }, // Real default: manual approval required on file 1/5
+                isTurboMode = { true },
+                getSaveFolderUri = { null },
+                onBatchTransferCompleted = { completion ->
+                    batchCompletions.add(completion)
+                },
+                onTransferCompleted = { entity ->
+                    runBlocking { repo.recordTransfer(entity) }
+                    completedLatch.countDown()
+                }
+            )
+            server = srv
+            val (tcpPort, _) = srv.start()
+            assertTrue(tcpPort > 0)
+
+            // 5 files including two identical-size files to verify zero history drops/overwrites
+            val files = listOf(
+                createTestFile("photo_01.jpg", 24 * 1024, seed = 1),
+                createTestFile("photo_02.jpg", 24 * 1024, seed = 2),
+                createTestFile("document_03.pdf", 36 * 1024, seed = 3),
+                createTestFile("song_04.mp3", 40 * 1024, seed = 4),
+                createTestFile("clip_05.mp4", 48 * 1024, seed = 5)
+            )
+            val batchId = "batch5test01"
+            val totalBatchBytes = files.sumOf { it.length() }
+
+            // Approve the FIRST incoming prompt once — files 2..5 in same batch must NOT prompt again
+            val approvalWatcher = async(Dispatchers.IO) {
+                var seenRequestId: String? = null
+                val deadline = System.currentTimeMillis() + 8_000L
+                while (System.currentTimeMillis() < deadline && completedLatch.count > 0) {
+                    val req = srv.pendingRequest.value
+                    if (req != null && req.requestId != seenRequestId) {
+                        seenRequestId = req.requestId
+                        val count = approvalPromptCount.incrementAndGet()
+                        assertEquals(5, req.batchTotal)
+                        assertEquals(totalBatchBytes, req.batchTotalBytes)
+                        srv.respondToRequest(req.requestId, true)
+                        assertEquals("Batch must only ask approval once", 1, count)
+                    }
+                    delay(20L)
+                }
+            }
+
+            val client = LocalShareClient(context, engine)
+            val observedIndices = mutableListOf<Int>()
+            files.forEachIndexed { idx, src ->
+                val batchIndex = idx + 1
+                var sawCurrentIndex = false
+                val res = client.sendFile(
+                    file = SelectedFileItem(
+                        uri = Uri.fromFile(src),
+                        displayName = src.name,
+                        sizeBytes = src.length(),
+                        mimeType = "application/octet-stream"
+                    ),
+                    targetIp = "127.0.0.1",
+                    targetPort = tcpPort,
+                    targetName = "BatchReceiver",
+                    pin = "",
+                    senderName = "BatchSender",
+                    turboMode = true,
+                    batchId = batchId,
+                    batchIndex = batchIndex,
+                    batchTotal = files.size,
+                    batchTotalBytes = totalBatchBytes,
+                    onProgress = { state ->
+                        if (state.currentFileIndex == batchIndex && state.totalFiles == 5) {
+                            sawCurrentIndex = true
+                        }
+                    }
+                )
+                assertEquals("File #${batchIndex} failed: ${res.errorReason}", TransferStatus.DONE, res.status)
+                assertEquals(src.length(), res.bytesTransferred)
+                assertTrue("Progress must report $batchIndex/5", sawCurrentIndex)
+                observedIndices.add(batchIndex)
+            }
+
+            assertTrue("All 5 files must complete on receiver", completedLatch.await(8, TimeUnit.SECONDS))
+            approvalWatcher.await()
+
+            assertEquals(1, approvalPromptCount.get())
+            assertEquals(listOf(1, 2, 3, 4, 5), observedIndices)
+            assertEquals(5, batchCompletions.size)
+            assertEquals(listOf(1, 2, 3, 4, 5), batchCompletions.map { it.batchIndex })
+            assertEquals(
+                files.map { it.name },
+                batchCompletions.map { it.entity.fileName }
+            )
+
+            // Verify ALL 5 files are stored completely in Room history (zero drops or collisions)
+            val storedRows = db.transferHistoryDao().observeAll().first()
+            assertEquals(5, storedRows.size)
+            assertEquals(files.map { it.name }.toSet(), storedRows.map { it.fileName }.toSet())
+        } finally {
+            db.close()
+        }
+    }
 }
+

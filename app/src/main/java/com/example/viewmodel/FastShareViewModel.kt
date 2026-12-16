@@ -15,11 +15,13 @@ import com.example.data.local.TransferHistoryEntity
 import com.example.data.repository.SettingsRepository
 import com.example.data.repository.TransferHistoryRepository
 import com.example.model.ActiveTransferState
+import com.example.model.CompletedTransferFile
 import com.example.model.HistoryFilter
 import com.example.model.IncomingTransferRequest
 import com.example.model.NearbyDevice
 import com.example.model.SelectedFileItem
 import com.example.model.ShareTab
+import com.example.model.TransferCompleteSummary
 import com.example.model.TransferDirection
 import com.example.model.TransferStatus
 import com.example.model.UserSettings
@@ -29,6 +31,7 @@ import com.example.network.LocalShareServer
 import com.example.network.NetworkConnectivityStatus
 import com.example.network.NetworkUtils
 import com.example.network.NsdDiscoveryManager
+import com.example.network.TransferBatchCompletion
 import com.example.optimization.DeviceCapabilityDetector
 import com.example.optimization.SmartPerformanceEngine
 import com.example.service.TransferForegroundService
@@ -53,6 +56,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.security.SecureRandom
+import java.util.UUID
 
 class FastShareViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -60,7 +64,16 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         private const val TAG = "FastShareViewModel"
         private const val SERVICE_UPDATE_THROTTLE_MS = 450L
         private const val SESSION_STALE_RETENTION_MS = 24 * 60 * 60_000L
+        private const val RECEIVE_BATCH_SETTLE_MS = 6_000L
     }
+
+    private data class ReceiveBatchAccumulator(
+        val peerName: String,
+        val expectedTotal: Int,
+        val files: MutableList<CompletedTransferFile> = mutableListOf(),
+        val speedSamples: MutableList<Long> = mutableListOf(),
+        var settleJob: Job? = null
+    )
 
     private val appContext = application.applicationContext
     private val secureRandom = SecureRandom()
@@ -154,6 +167,9 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
+    private val _transferCompleteSummary = MutableStateFlow<TransferCompleteSummary?>(null)
+    val transferCompleteSummary: StateFlow<TransferCompleteSummary?> = _transferCompleteSummary.asStateFlow()
+
     private val shareClient = LocalShareClient(
         context = appContext,
         performanceEngine = performanceEngine,
@@ -163,6 +179,8 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     private val sendLifecycleMutex = Mutex()
+    private val receiveBatchMutex = Mutex()
+    private val pendingReceiveBatches = mutableMapOf<String, ReceiveBatchAccumulator>()
     private val networkRecoveryMutex = Mutex()
     private var sendJob: Job? = null
 
@@ -219,14 +237,17 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                 historyRepository.updateLocalFilePath(transferKey, savedPath)
             }
         },
+        onBatchTransferCompleted = { completion ->
+            if (completion.entity.status == TransferStatus.DONE.name) {
+                handleReceivedBatchCompletion(completion)
+            }
+        },
         onTransferCompleted = { entity ->
             viewModelScope.launch(Dispatchers.IO) {
                 historyRepository.recordTransfer(entity)
-                val strings = stringsFor(settings.value.language)
-                _snackbarMessage.value = if (entity.status == TransferStatus.DONE.name) {
-                    "${strings.transferComplete}: ${entity.fileName}"
-                } else {
-                    "${strings.transferFailed}: ${entity.fileName}"
+                if (entity.status != TransferStatus.DONE.name) {
+                    val strings = stringsFor(settings.value.language)
+                    _snackbarMessage.value = "${strings.transferFailed}: ${entity.fileName}"
                 }
             }
         }
@@ -537,6 +558,12 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun onExternalFilesShared(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        selectTab(ShareTab.SEND)
+        onFilesPicked(uris)
+    }
+
     fun removeSelectedFile(uri: Uri) {
         _selectedFiles.value = _selectedFiles.value.filterNot { it.uri == uri }
     }
@@ -579,8 +606,8 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         nsdManager.stopDiscovery()
         _showManualConnectDialog.value = false
 
-        if (_selectedFiles.value.isNotEmpty() && cleanPin != null) {
-            sendSelectedFilesToDevice(manualDevice, cleanPin)
+        if (_selectedFiles.value.isNotEmpty()) {
+            sendSelectedFilesToDevice(manualDevice, cleanPin.orEmpty())
         }
     }
 
@@ -594,11 +621,8 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
             _snackbarMessage.value = strings.pickFileFirst
             return
         }
-        if (!device.prefilledPin.isNullOrBlank() && device.prefilledPin.length == 4) {
-            sendSelectedFilesToDevice(device, device.prefilledPin)
-        } else {
-            _pinPromptDevice.value = device
-        }
+        // Send immediately without asking for a PIN when a peer device is found/connected
+        sendSelectedFilesToDevice(device, device.prefilledPin.orEmpty())
     }
 
     fun dismissPinPrompt() {
@@ -639,7 +663,27 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                         val myDeviceName = settings.value.deviceName.ifBlank {
                             settingsRepository.getDefaultDeviceName()
                         }
-                        for (file in files) {
+                        val batchId = UUID.randomUUID().toString().replace("-", "").take(12)
+                        val batchTotal = files.size
+                        val batchTotalBytes = files.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                        val batchResults = mutableListOf<CompletedTransferFile>()
+                        var totalSentBytes = 0L
+                        val speedSamples = mutableListOf<Long>()
+
+                        for ((index, file) in files.withIndex()) {
+                            val batchIndex = index + 1
+                            // Immediately reflect the active 1-by-1 file queue item in UI before handshake completes
+                            _activeSend.value = ActiveTransferState(
+                                fileName = file.displayName,
+                                peerName = device.name,
+                                direction = TransferDirection.SENT,
+                                transferredBytes = 0L,
+                                totalBytes = file.sizeBytes,
+                                speedBytesPerSec = 0L,
+                                isTurbo = settings.value.turboMode,
+                                currentFileIndex = batchIndex,
+                                totalFiles = batchTotal
+                            )
                             val result = shareClient.sendFile(
                                 file = file,
                                 targetIp = device.ipAddress,
@@ -648,18 +692,20 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                                 pin = pin,
                                 senderName = myDeviceName,
                                 turboMode = settings.value.turboMode,
+                                batchId = batchId,
+                                batchIndex = batchIndex,
+                                batchTotal = batchTotal,
+                                batchTotalBytes = batchTotalBytes,
                                 onProgress = { progress -> _activeSend.value = progress }
                             )
-                            val transferKey = if (result.transferId.isNotBlank()) {
-                                "send:${result.transferId}:${file.sizeBytes}"
-                            } else {
-                                ""
-                            }
+                            val uniqueSuffix = result.transferId.ifBlank { file.displayName.hashCode().toString() }
+                            val transferKey = "send:$batchId:$batchIndex:$uniqueSuffix"
+                            val finalSize = file.sizeBytes.coerceAtLeast(result.bytesTransferred)
                             withContext(Dispatchers.IO + NonCancellable) {
                                 historyRepository.recordTransfer(
                                     TransferHistoryEntity(
                                         fileName = file.displayName,
-                                        sizeBytes = file.sizeBytes.coerceAtLeast(result.bytesTransferred),
+                                        sizeBytes = finalSize,
                                         speedBytesPerSec = result.speedBytesPerSec,
                                         direction = TransferDirection.SENT.name,
                                         status = result.status.name,
@@ -672,8 +718,27 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                                     )
                                 )
                             }
-                            if (result.status != TransferStatus.DONE) {
+                            batchResults.add(
+                                CompletedTransferFile(
+                                    fileName = file.displayName,
+                                    sizeBytes = finalSize,
+                                    status = result.status
+                                )
+                            )
+                            if (result.status == TransferStatus.DONE) {
+                                totalSentBytes += finalSize
+                                if (result.speedBytesPerSec > 0L) {
+                                    speedSamples.add(result.speedBytesPerSec)
+                                }
+                                // Drain completed file from queue immediately so user sees 1-by-1 progress
+                                _selectedFiles.value = _selectedFiles.value.filterNot { it.uri == file.uri }
+                            } else {
                                 allDone = false
+                                val isSingleFileReadError = result.errorReason == "Cannot read selected file" ||
+                                    result.errorReason == "Permission denied for selected file"
+                                if (isSingleFileReadError) {
+                                    continue
+                                }
                                 _snackbarMessage.value = when {
                                     result.status == TransferStatus.CANCELLED && result.errorReason == "REJECTED" ->
                                         strings.errorRejected
@@ -681,6 +746,10 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                                         strings.statusCancelled
                                     result.errorReason == "INSUFFICIENT_STORAGE" ->
                                         strings.errorInsufficientStorage
+                                    result.errorReason == "INVALID_PIN" && pin.isBlank() -> {
+                                        _pinPromptDevice.value = device
+                                        strings.enterPinPrompt
+                                    }
                                     result.errorReason == "INVALID_PIN" ->
                                         strings.errorInvalidPin
                                     result.errorReason == "INTEGRITY_MISMATCH" ->
@@ -691,9 +760,23 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                                 break
                             }
                         }
+
+                        if (batchResults.any { it.status == TransferStatus.DONE }) {
+                            val avgSpeed = if (speedSamples.isNotEmpty()) {
+                                speedSamples.average().toLong()
+                            } else {
+                                0L
+                            }
+                            _transferCompleteSummary.value = TransferCompleteSummary(
+                                direction = TransferDirection.SENT,
+                                peerName = device.name,
+                                files = batchResults.toList(),
+                                totalBytes = totalSentBytes,
+                                averageSpeedBytesPerSec = avgSpeed
+                            )
+                        }
                         if (allDone) {
                             _selectedFiles.value = emptyList()
-                            _snackbarMessage.value = strings.transferComplete
                         }
                     } finally {
                         _activeSend.value = null
@@ -745,6 +828,84 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun dismissTransferCompleteSummary() {
+        _transferCompleteSummary.value = null
+    }
+
+    fun openHistoryFromSummary() {
+        _transferCompleteSummary.value = null
+        selectTab(ShareTab.HISTORY)
+    }
+
+    private fun handleReceivedBatchCompletion(completion: TransferBatchCompletion) {
+        val entity = completion.entity
+        val completedFile = CompletedTransferFile(
+            fileName = entity.fileName,
+            sizeBytes = entity.sizeBytes,
+            status = TransferStatus.DONE,
+            localFilePath = entity.localFilePath
+        )
+
+        if (completion.batchId.isBlank() || completion.batchTotal <= 1) {
+            _transferCompleteSummary.value = TransferCompleteSummary(
+                direction = TransferDirection.RECEIVED,
+                peerName = entity.peerName,
+                files = listOf(completedFile),
+                totalBytes = entity.sizeBytes,
+                averageSpeedBytesPerSec = entity.speedBytesPerSec
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            receiveBatchMutex.withLock {
+                val acc = pendingReceiveBatches.getOrPut(completion.batchId) {
+                    ReceiveBatchAccumulator(
+                        peerName = entity.peerName,
+                        expectedTotal = completion.batchTotal
+                    )
+                }
+                acc.files.add(completedFile)
+                if (entity.speedBytesPerSec > 0L) {
+                    acc.speedSamples.add(entity.speedBytesPerSec)
+                }
+                acc.settleJob?.cancel()
+
+                if (acc.files.size >= acc.expectedTotal || completion.batchIndex >= acc.expectedTotal) {
+                    pendingReceiveBatches.remove(completion.batchId)
+                    publishReceiveBatchSummary(acc)
+                } else {
+                    val batchIdKey = completion.batchId
+                    acc.settleJob = viewModelScope.launch {
+                        delay(RECEIVE_BATCH_SETTLE_MS)
+                        receiveBatchMutex.withLock {
+                            val pending = pendingReceiveBatches.remove(batchIdKey) ?: return@withLock
+                            if (pending.files.isNotEmpty()) {
+                                publishReceiveBatchSummary(pending)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun publishReceiveBatchSummary(acc: ReceiveBatchAccumulator) {
+        val totalBytes = acc.files.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val avgSpeed = if (acc.speedSamples.isNotEmpty()) {
+            acc.speedSamples.average().toLong()
+        } else {
+            0L
+        }
+        _transferCompleteSummary.value = TransferCompleteSummary(
+            direction = TransferDirection.RECEIVED,
+            peerName = acc.peerName,
+            files = acc.files.toList(),
+            totalBytes = totalBytes,
+            averageSpeedBytesPerSec = avgSpeed
+        )
+    }
+
     fun showMessage(message: String) {
         _snackbarMessage.value = message
     }
@@ -755,6 +916,8 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         super.onCleared()
+        pendingReceiveBatches.values.forEach { it.settleJob?.cancel() }
+        pendingReceiveBatches.clear()
         TransferForegroundService.setCancelCallback(null)
         TransferForegroundService.stop(appContext)
         if (networkCallbackRegistered) {

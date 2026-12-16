@@ -6,6 +6,7 @@ import com.example.model.ActiveTransferState
 import com.example.model.SelectedFileItem
 import com.example.model.TransferDirection
 import com.example.model.TransferStatus
+import com.example.optimization.DevicePerformanceTier
 import com.example.optimization.SmartPerformanceEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -17,8 +18,11 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.net.ConnectException
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
@@ -43,6 +47,7 @@ class LocalShareClient(
     companion object {
         private const val TAG = "LocalShareClient"
         private const val CONNECT_TIMEOUT_MS = 8_000
+        private const val HANDSHAKE_APPROVAL_READ_TIMEOUT_MS = 65_000
         private const val SOCKET_READ_TIMEOUT_MS = 30_000
         private const val MAX_RETRY_ATTEMPTS = 4
         const val DEFAULT_RECONNECT_WAIT_MAX_MS = 12_000L
@@ -103,6 +108,10 @@ class LocalShareClient(
         senderName: String,
         turboMode: Boolean,
         maxAttempts: Int = MAX_RETRY_ATTEMPTS,
+        batchId: String = "",
+        batchIndex: Int = 1,
+        batchTotal: Int = 1,
+        batchTotalBytes: Long = file.sizeBytes,
         onProgress: (ActiveTransferState) -> Unit
     ): SendFileResult = withContext(Dispatchers.IO) {
         // Ensure any previous socket is completely closed before starting a new transfer
@@ -152,6 +161,10 @@ class LocalShareClient(
                 pin = pin,
                 senderName = senderName,
                 turboMode = turboMode,
+                batchId = batchId,
+                batchIndex = batchIndex,
+                batchTotal = batchTotal,
+                batchTotalBytes = batchTotalBytes,
                 onProgress = onProgress
             )
             lastResult = result
@@ -198,6 +211,10 @@ class LocalShareClient(
         pin: String,
         senderName: String,
         turboMode: Boolean,
+        batchId: String,
+        batchIndex: Int,
+        batchTotal: Int,
+        batchTotalBytes: Long,
         onProgress: (ActiveTransferState) -> Unit
     ): SendFileResult {
         val adapter = performanceEngine.createTransferSessionAdapter()
@@ -228,13 +245,15 @@ class LocalShareClient(
             socket.tcpNoDelay = true
             socket.sendBufferSize = initialPlan.socketBufferBytes
             socket.connect(InetSocketAddress(targetIp, targetPort), CONNECT_TIMEOUT_MS)
-            socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+            // Wait long enough for receiver's 60s manual approval prompt before timing out
+            socket.soTimeout = HANDSHAKE_APPROVAL_READ_TIMEOUT_MS
 
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream(), initialPlan.socketBufferBytes)
 
             val meta = JSONObject().apply {
                 put("pin", pin.trim())
+                put("direct", pin.isBlank())
                 put("senderName", senderName)
                 put("fileName", file.displayName)
                 put("sizeBytes", file.sizeBytes)
@@ -242,6 +261,12 @@ class LocalShareClient(
                 put("turbo", turboMode)
                 put("transferId", transferId)
                 put("sha256", true)
+                if (batchId.isNotBlank()) put("batchId", batchId)
+                if (batchTotal > 1) {
+                    put("batchIndex", batchIndex.coerceIn(1, batchTotal))
+                    put("batchTotal", batchTotal)
+                    put("batchTotalBytes", batchTotalBytes.coerceAtLeast(file.sizeBytes))
+                }
             }
 
             output.write((LocalShareServer.PROTOCOL_HEADER + "\n").toByteArray(StandardCharsets.UTF_8))
@@ -255,6 +280,7 @@ class LocalShareClient(
                 errorReason = "No response from peer",
                 transferId = transferId
             )
+            socket.soTimeout = SOCKET_READ_TIMEOUT_MS
 
             resumeOffset = when {
                 response == "OK" -> 0L
@@ -301,7 +327,12 @@ class LocalShareClient(
             )
 
             val digest = MessageDigest.getInstance("SHA-256")
-            val maxBuf = ByteArray(512 * 1024)
+            val bufferCeiling = if (initialPlan.tier == DevicePerformanceTier.LOW_END) {
+                128 * 1024
+            } else {
+                512 * 1024
+            }
+            val maxBuf = ByteArray(bufferCeiling)
             var lastUiUpdate = 0L
             sentBytes = resumeOffset
 
@@ -406,7 +437,9 @@ class LocalShareClient(
                                 isTurbo = turboMode,
                                 chunkSizeKb = adapter.activePlan.chunkSizeKb,
                                 integrityLabel = adapter.activePlan.integrityMode,
-                                isResuming = resumeOffset > 0L
+                                isResuming = resumeOffset > 0L,
+                                currentFileIndex = batchIndex.coerceIn(1, batchTotal.coerceAtLeast(1)),
+                                totalFiles = batchTotal.coerceAtLeast(1)
                             )
                         )
                     }
@@ -436,21 +469,48 @@ class LocalShareClient(
 
             val elapsedSec = ((System.currentTimeMillis() - transferStartMs).coerceAtLeast(1L)) / 1000.0
             val effectiveBytes = (sentBytes - resumeOffset).coerceAtLeast(0L)
+            val finalSpeed = (effectiveBytes / elapsedSec).toLong()
+            onProgress(
+                ActiveTransferState(
+                    fileName = file.displayName,
+                    peerName = targetName,
+                    direction = TransferDirection.SENT,
+                    transferredBytes = sentBytes,
+                    totalBytes = file.sizeBytes.coerceAtLeast(sentBytes),
+                    speedBytesPerSec = finalSpeed,
+                    isTurbo = turboMode,
+                    chunkSizeKb = adapter.activePlan.chunkSizeKb,
+                    integrityLabel = adapter.activePlan.integrityMode,
+                    isResuming = resumeOffset > 0L,
+                    currentFileIndex = batchIndex.coerceIn(1, batchTotal.coerceAtLeast(1)),
+                    totalFiles = batchTotal.coerceAtLeast(1)
+                )
+            )
             return SendFileResult(
                 status = TransferStatus.DONE,
                 bytesTransferred = sentBytes,
-                speedBytesPerSec = (effectiveBytes / elapsedSec).toLong(),
+                speedBytesPerSec = finalSpeed,
                 transferId = transferId,
                 resumedFromBytes = resumeOffset
             )
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            val friendlyError = when {
+                cancelledByUser -> "Cancelled"
+                e is NoRouteToHostException ->
+                    "Peer unreachable on local network (check Wi-Fi/hotspot client isolation)"
+                e is SocketTimeoutException ->
+                    "Connection timed out (peer may be on an isolated hotspot or different subnet)"
+                e is ConnectException ->
+                    "Peer refused connection (ensure Fast Share Receive is open on $targetIp)"
+                else -> e.message ?: "Connection failed"
+            }
             return SendFileResult(
                 status = if (cancelledByUser) TransferStatus.CANCELLED else TransferStatus.FAILED,
                 bytesTransferred = sentBytes,
                 speedBytesPerSec = 0L,
-                errorReason = if (cancelledByUser) "Cancelled" else (e.message ?: "Connection failed"),
+                errorReason = friendlyError,
                 transferId = transferId,
                 resumedFromBytes = resumeOffset
             )

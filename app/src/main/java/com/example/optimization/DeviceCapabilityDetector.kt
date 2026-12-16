@@ -116,9 +116,14 @@ class DeviceCapabilityDetector(context: Context) {
     }
 
     private fun measureRealStoragePerformance() {
-        val benchFile = File(appContext.cacheDir, ".fastshare_io_bench.tmp")
-        val totalBytes = 2 * 1024 * 1024 // 2 MB real sequential I/O check
-        val block = ByteArray(128 * 1024) { idx -> (idx and 0xFF).toByte() }
+        val cacheDir = appContext.cacheDir
+        // Skip benchmark on severely constrained storage (< 64 MB free) to avoid unnecessary I/O wear
+        if (cacheDir.usableSpace in 1L until (64L * 1024L * 1024L)) {
+            return
+        }
+        val benchFile = File(cacheDir, ".fastshare_io_bench.tmp")
+        val totalBytes = 512 * 1024 // Lightweight 512 KB sequential I/O probe
+        val block = ByteArray(64 * 1024) { idx -> (idx and 0xFF).toByte() }
         try {
             val writeStartNs = System.nanoTime()
             FileOutputStream(benchFile).use { fos ->
@@ -136,7 +141,7 @@ class DeviceCapabilityDetector(context: Context) {
             val writeElapsedSec = ((System.nanoTime() - writeStartNs).coerceAtLeast(1L)) / 1_000_000_000.0
             cachedStorageWriteMBps = (totalBytes / (1024.0 * 1024.0)) / writeElapsedSec
 
-            val readBuf = ByteArray(128 * 1024)
+            val readBuf = ByteArray(64 * 1024)
             val readStartNs = System.nanoTime()
             var totalRead = 0L
             FileInputStream(benchFile).use { fis ->

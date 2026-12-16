@@ -40,6 +40,7 @@ class WebAuthManager(
         const val DEFAULT_DOWNLOAD_TICKET_TTL_MS = 60_000L
         private const val MAX_ACTIVE_SESSIONS = 32
         private const val MAX_ACTIVE_TICKETS = 64
+        private const val MAX_RANGE_TICKET_USES = 8
         private const val ATTEMPT_RESET_WINDOW_MS = 5 * 60_000L
     }
 
@@ -58,9 +59,11 @@ class WebAuthManager(
 
     private data class DownloadTicket(
         val ticket: String,
+        val sessionToken: String,
         val fileId: String,
         val clientIp: String,
-        val expiresAtMs: Long
+        val expiresAtMs: Long,
+        var rangeUseCount: Int = 0
     )
 
     private val secureRandom = SecureRandom()
@@ -219,6 +222,7 @@ class WebAuthManager(
             val ticket = generateRandomHex(24)
             downloadTickets[ticket] = DownloadTicket(
                 ticket = ticket,
+                sessionToken = token!!,
                 fileId = fileId,
                 clientIp = key,
                 expiresAtMs = now + downloadTicketTtlMs
@@ -228,8 +232,8 @@ class WebAuthManager(
 
     /**
      * Validates a download ticket for the requested fileId and client IP.
-     * Supports browser Range retries while unexpired by keeping ticket valid until its short TTL
-     * or invalidating immediately when singleUse=true.
+     * Supports bounded browser Range retries while unexpired and while the issuing session
+     * remains active, or invalidates immediately when consume=true.
      */
     fun validateDownloadTicket(
         ticket: String?,
@@ -242,9 +246,19 @@ class WebAuthManager(
         pruneExpiredLocked(now)
         val record = downloadTickets[ticket] ?: return false
         val key = clientIp.ifBlank { "unknown" }
-        val valid = record.fileId == fileId && record.clientIp == key && now < record.expiresAtMs
+        val sessionActive = sessions.containsKey(record.sessionToken)
+        val valid = sessionActive &&
+            record.fileId == fileId &&
+            record.clientIp == key &&
+            now < record.expiresAtMs &&
+            record.rangeUseCount < MAX_RANGE_TICKET_USES
         if (consume || !valid) {
             downloadTickets.remove(ticket)
+        } else {
+            record.rangeUseCount++
+            if (record.rangeUseCount >= MAX_RANGE_TICKET_USES) {
+                downloadTickets.remove(ticket)
+            }
         }
         valid
     }
@@ -252,6 +266,7 @@ class WebAuthManager(
     fun revokeSession(token: String?) = synchronized(lock) {
         if (!token.isNullOrBlank()) {
             sessions.remove(token)
+            downloadTickets.entries.removeIf { (_, rec) -> rec.sessionToken == token }
         }
     }
 

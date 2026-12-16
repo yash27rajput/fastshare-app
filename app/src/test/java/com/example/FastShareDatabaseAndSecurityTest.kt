@@ -267,4 +267,94 @@ class FastShareDatabaseAndSecurityTest {
         assertTrue(NetworkUtils.hasSufficientStorage(dir, 1024L))
         assertFalse(NetworkUtils.hasSufficientStorage(dir, Long.MAX_VALUE / 2L))
     }
+
+    @Test
+    fun `fileprovider only grants uris inside ReceivedFiles and rejects broad paths`() {
+        val receivedDir = File(context.filesDir, "ReceivedFiles").apply { mkdirs() }
+        val completedFile = File(receivedDir, "photo_ok.jpg").apply { writeText("ok") }
+        val outsideFilesDir = File(context.filesDir, "outside_secret.txt").apply { writeText("secret") }
+        val cacheSecret = File(context.cacheDir, "cache_secret.txt").apply { writeText("secret") }
+
+        try {
+            val authority = "${context.packageName}.fileprovider"
+            val allowedUri = androidx.core.content.FileProvider.getUriForFile(context, authority, completedFile)
+            assertNotNull(allowedUri)
+            assertTrue(allowedUri.toString().contains("received_files"))
+
+            var outsideBlocked = false
+            try {
+                androidx.core.content.FileProvider.getUriForFile(context, authority, outsideFilesDir)
+            } catch (_: IllegalArgumentException) {
+                outsideBlocked = true
+            }
+            assertTrue("Files outside ReceivedFiles must be rejected by FileProvider", outsideBlocked)
+
+            var cacheBlocked = false
+            try {
+                androidx.core.content.FileProvider.getUriForFile(context, authority, cacheSecret)
+            } catch (_: IllegalArgumentException) {
+                cacheBlocked = true
+            }
+            assertTrue("Cache files must be rejected by FileProvider", cacheBlocked)
+        } finally {
+            completedFile.delete()
+            outsideFilesDir.delete()
+            cacheSecret.delete()
+        }
+    }
+
+    @Test
+    fun `backup and data extraction rules exclude databases, partials, and received files`() {
+        fun parseXmlTags(resId: Int): List<Pair<String, Map<String, String>>> {
+            val parser = context.resources.getXml(resId)
+            val tags = mutableListOf<Pair<String, Map<String, String>>>()
+            var event = parser.eventType
+            while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (event == org.xmlpull.v1.XmlPullParser.START_TAG) {
+                    val attrs = (0 until parser.attributeCount).associate { idx ->
+                        parser.getAttributeName(idx) to parser.getAttributeValue(idx)
+                    }
+                    tags.add(parser.name to attrs)
+                }
+                event = parser.next()
+            }
+            return tags
+        }
+
+        val backupTags = parseXmlTags(R.xml.backup_rules)
+        val backupIncludes = backupTags.filter { it.first == "include" }
+        assertEquals(1, backupIncludes.size)
+        assertEquals("file", backupIncludes.first().second["domain"])
+        assertEquals("datastore/fast_share_settings.preferences_pb", backupIncludes.first().second["path"])
+        assertTrue(backupIncludes.none { it.second["domain"] == "database" || it.second["path"] == "." })
+
+        val extractionTags = parseXmlTags(R.xml.data_extraction_rules)
+        assertTrue(
+            extractionTags.any {
+                it.first == "cloud-backup" && it.second["disableIfNoEncryptionCapabilities"] == "true"
+            }
+        )
+        assertTrue(extractionTags.any { it.first == "device-transfer" })
+        val extractionIncludes = extractionTags.filter { it.first == "include" }
+        assertEquals(2, extractionIncludes.size)
+        assertTrue(
+            extractionIncludes.all {
+                it.second["domain"] == "file" && it.second["path"] == "datastore/fast_share_settings.preferences_pb"
+            }
+        )
+    }
+
+    @Test
+    fun `nsd discovery manager lifecycle start stop restart and release are idempotent and safe`() {
+        val manager = com.example.network.NsdDiscoveryManager(context)
+        manager.registerService("TestPhone", 9090, 8080, true)
+        manager.startDiscovery()
+        manager.restartDiscovery()
+        manager.stopDiscovery()
+        manager.unregisterService()
+        manager.release()
+        assertFalse(manager.isScanning.value)
+        assertTrue(manager.discoveredDevices.value.isEmpty())
+    }
 }
+

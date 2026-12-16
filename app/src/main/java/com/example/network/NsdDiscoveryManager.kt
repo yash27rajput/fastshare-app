@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.net.Inet4Address
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class NsdDiscoveryManager(context: Context) {
 
@@ -26,6 +27,7 @@ class NsdDiscoveryManager(context: Context) {
     private val wifiManager: WifiManager? =
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
+    private val stateLock = Any()
     private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile
     private var registrationListener: NsdManager.RegistrationListener? = null
@@ -34,6 +36,7 @@ class NsdDiscoveryManager(context: Context) {
     @Volatile
     private var registeredServiceName: String? = null
 
+    private val discoveryGeneration = AtomicInteger(0)
     private val resolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
     private val isResolving = AtomicBoolean(false)
 
@@ -49,51 +52,67 @@ class NsdDiscoveryManager(context: Context) {
         httpPort: Int,
         turboEnabled: Boolean
     ) {
-        unregisterService()
-        val manager = nsdManager ?: return
-        if (tcpPort <= 0) return
+        synchronized(stateLock) {
+            unregisterServiceLocked()
+            val manager = nsdManager ?: return
+            if (tcpPort <= 0) return
 
-        val safeServiceName = "$SERVICE_PREFIX${deviceName.take(24).ifBlank { "Device" }}"
-        val serviceInfo = NsdServiceInfo().apply {
-            serviceName = safeServiceName
-            serviceType = SERVICE_TYPE
-            port = tcpPort
+            val safeServiceName = "$SERVICE_PREFIX${deviceName.take(24).ifBlank { "Device" }}"
+            val serviceInfo = NsdServiceInfo().apply {
+                serviceName = safeServiceName
+                serviceType = SERVICE_TYPE
+                port = tcpPort
+                try {
+                    setAttribute("name", deviceName.take(32))
+                    setAttribute("http", httpPort.toString())
+                    setAttribute("turbo", if (turboEnabled) "1" else "0")
+                } catch (_: Exception) {
+                    // TXT attributes best-effort
+                }
+            }
+
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(info: NsdServiceInfo) {
+                    if (registrationListener === this) {
+                        registeredServiceName = info.serviceName
+                    }
+                }
+
+                override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                    if (registrationListener === this) {
+                        registeredServiceName = null
+                        registrationListener = null
+                    }
+                }
+
+                override fun onServiceUnregistered(info: NsdServiceInfo) {
+                    if (registrationListener === this) {
+                        registeredServiceName = null
+                    }
+                }
+
+                override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                    if (registrationListener === this) {
+                        registeredServiceName = null
+                    }
+                }
+            }
+
+            registrationListener = listener
             try {
-                setAttribute("name", deviceName.take(32))
-                setAttribute("http", httpPort.toString())
-                setAttribute("turbo", if (turboEnabled) "1" else "0")
+                manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
             } catch (_: Exception) {
-                // TXT attributes best-effort
-            }
-        }
-
-        val listener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(info: NsdServiceInfo) {
-                registeredServiceName = info.serviceName
-            }
-
-            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                registrationListener = null
                 registeredServiceName = null
             }
-
-            override fun onServiceUnregistered(info: NsdServiceInfo) {
-                registeredServiceName = null
-            }
-
-            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {
-                registeredServiceName = null
-            }
-        }
-
-        registrationListener = listener
-        try {
-            manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
-        } catch (_: Exception) {
-            registrationListener = null
         }
     }
 
-    fun unregisterService() {
+    fun unregisterService() = synchronized(stateLock) {
+        unregisterServiceLocked()
+    }
+
+    private fun unregisterServiceLocked() {
         val manager = nsdManager ?: return
         val listener = registrationListener ?: return
         registrationListener = null
@@ -105,67 +124,75 @@ class NsdDiscoveryManager(context: Context) {
     }
 
     fun startDiscovery() {
-        stopDiscovery()
-        val manager = nsdManager ?: return
-        acquireMulticastLock()
+        synchronized(stateLock) {
+            stopDiscoveryLocked()
+            val manager = nsdManager ?: return
+            val generation = discoveryGeneration.incrementAndGet()
+            acquireMulticastLock()
 
-        val listener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {
-                if (discoveryListener !== this) return
-                _isScanning.value = true
-            }
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {
+                    if (discoveryListener !== this || discoveryGeneration.get() != generation) return
+                    _isScanning.value = true
+                }
 
-            override fun onServiceFound(service: NsdServiceInfo) {
-                if (discoveryListener !== this) return
-                if (!service.serviceType.trimEnd('.').equals(SERVICE_TYPE.trimEnd('.'), ignoreCase = true)) return
-                if (service.serviceName == registeredServiceName) return
-                resolveQueue.offer(service)
-                drainResolveQueue()
-            }
+                override fun onServiceFound(service: NsdServiceInfo) {
+                    if (discoveryListener !== this || discoveryGeneration.get() != generation) return
+                    if (!service.serviceType.trimEnd('.').equals(SERVICE_TYPE.trimEnd('.'), ignoreCase = true)) return
+                    if (service.serviceName == registeredServiceName) return
+                    resolveQueue.offer(service)
+                    drainResolveQueue(generation)
+                }
 
-            override fun onServiceLost(service: NsdServiceInfo) {
-                if (discoveryListener !== this) return
-                _discoveredDevices.value = _discoveredDevices.value.filterNot {
-                    it.id == service.serviceName
+                override fun onServiceLost(service: NsdServiceInfo) {
+                    if (discoveryListener !== this || discoveryGeneration.get() != generation) return
+                    _discoveredDevices.value = _discoveredDevices.value.filterNot {
+                        it.id == service.serviceName
+                    }
+                }
+
+                override fun onDiscoveryStopped(serviceType: String) {
+                    if (discoveryListener === this) {
+                        _isScanning.value = false
+                    }
+                }
+
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    synchronized(stateLock) {
+                        if (discoveryListener === this) {
+                            _isScanning.value = false
+                            discoveryListener = null
+                            releaseMulticastLock()
+                        }
+                    }
+                    try {
+                        manager.stopServiceDiscovery(this)
+                    } catch (_: Exception) {
+                    }
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    if (discoveryListener === this) {
+                        _isScanning.value = false
+                    }
                 }
             }
 
-            override fun onDiscoveryStopped(serviceType: String) {
-                if (discoveryListener === this) {
-                    _isScanning.value = false
-                }
+            discoveryListener = listener
+            try {
+                manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            } catch (_: Exception) {
+                _isScanning.value = false
+                discoveryListener = null
+                releaseMulticastLock()
             }
-
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                if (discoveryListener === this) {
-                    _isScanning.value = false
-                    discoveryListener = null
-                }
-                try {
-                    manager.stopServiceDiscovery(this)
-                } catch (_: Exception) {
-                }
-            }
-
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                if (discoveryListener === this) {
-                    _isScanning.value = false
-                }
-            }
-        }
-
-        discoveryListener = listener
-        try {
-            manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-        } catch (_: Exception) {
-            _isScanning.value = false
-            discoveryListener = null
         }
     }
 
     @Suppress("DEPRECATION")
-    private fun drainResolveQueue() {
+    private fun drainResolveQueue(expectedGeneration: Int) {
         val manager = nsdManager ?: return
+        if (discoveryGeneration.get() != expectedGeneration || discoveryListener == null) return
         if (!isResolving.compareAndSet(false, true)) return
         val next = resolveQueue.poll()
         if (next == null) {
@@ -177,12 +204,14 @@ class NsdDiscoveryManager(context: Context) {
             manager.resolveService(next, object : NsdManager.ResolveListener {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                     isResolving.set(false)
-                    drainResolveQueue()
+                    if (discoveryGeneration.get() == expectedGeneration && discoveryListener != null) {
+                        drainResolveQueue(expectedGeneration)
+                    }
                 }
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
                     try {
-                        if (discoveryListener == null) return
+                        if (discoveryGeneration.get() != expectedGeneration || discoveryListener == null) return
                         val hostIp = extractPreferredIpv4(serviceInfo)
                         val localIps = NetworkUtils.getAllLocalIpv4Addresses()
                         if (!hostIp.isNullOrBlank() &&
@@ -212,8 +241,8 @@ class NsdDiscoveryManager(context: Context) {
                         }
                     } finally {
                         isResolving.set(false)
-                        if (discoveryListener != null) {
-                            drainResolveQueue()
+                        if (discoveryGeneration.get() == expectedGeneration && discoveryListener != null) {
+                            drainResolveQueue(expectedGeneration)
                         }
                     }
                 }
@@ -234,7 +263,12 @@ class NsdDiscoveryManager(context: Context) {
         return serviceInfo.host?.hostAddress
     }
 
-    fun stopDiscovery() {
+    fun stopDiscovery() = synchronized(stateLock) {
+        stopDiscoveryLocked()
+    }
+
+    private fun stopDiscoveryLocked() {
+        discoveryGeneration.incrementAndGet()
         val manager = nsdManager
         val listener = discoveryListener
         discoveryListener = null
@@ -250,15 +284,15 @@ class NsdDiscoveryManager(context: Context) {
         releaseMulticastLock()
     }
 
-    fun restartDiscovery() {
-        stopDiscovery()
+    fun restartDiscovery() = synchronized(stateLock) {
+        stopDiscoveryLocked()
         _discoveredDevices.value = emptyList()
         startDiscovery()
     }
 
-    fun release() {
-        stopDiscovery()
-        unregisterService()
+    fun release() = synchronized(stateLock) {
+        stopDiscoveryLocked()
+        unregisterServiceLocked()
     }
 
     private fun acquireMulticastLock() {

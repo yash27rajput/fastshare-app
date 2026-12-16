@@ -26,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -183,8 +182,10 @@ fun SendTabContent(
                 }
 
                 AnimatedVisibility(visible = selectedFiles.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HorizontalDivider(color = fastShareColors.innerOutline)
+                    Column(
+                        modifier = Modifier.padding(top = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         selectedFiles.forEach { file ->
                             SelectedFileRow(
                                 file = file,
@@ -307,8 +308,6 @@ fun SendTabContent(
                         }
                     }
 
-                    HorizontalDivider(color = fastShareColors.innerOutline)
-
                     // Direct IP connect option
                     FilledTonalButton(
                         onClick = onOpenManualConnect,
@@ -372,7 +371,7 @@ fun SendTabContent(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(38.dp)
                                     .clip(CircleShape)
                                     .background(fastShareColors.cardHigh),
                                 contentAlignment = Alignment.Center
@@ -387,7 +386,7 @@ fun SendTabContent(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = strings.browserShareTitle,
-                                    style = MaterialTheme.typography.titleSmall,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -408,7 +407,7 @@ fun SendTabContent(
                                     text = strings.openLinkChip,
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = fastShareColors.onPill,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                                 )
                             }
                         }

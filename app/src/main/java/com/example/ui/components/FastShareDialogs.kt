@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -42,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,8 +52,12 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.model.AppLanguage
 import com.example.model.FastShareStrings
+import com.example.model.FormatUtils
 import com.example.model.NearbyDevice
 import com.example.model.ThemeMode
+import com.example.model.TransferCompleteSummary
+import com.example.model.TransferDirection
+import com.example.model.TransferStatus
 import com.example.model.UserSettings
 import com.example.model.stringsFor
 import com.example.network.LocalShareServer
@@ -407,7 +413,6 @@ fun ManualConnectDialog(
 ) {
     var ip by remember { mutableStateOf("") }
     var port by remember { mutableStateOf(LocalShareServer.PREFERRED_TCP_PORT.toString()) }
-    var pin by remember { mutableStateOf("") }
     val fastShareColors = LocalFastShareColors.current
 
     Dialog(onDismissRequest = onDismiss) {
@@ -456,30 +461,17 @@ fun ManualConnectDialog(
                         .testTag("manual_ip_input")
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = port,
-                        onValueChange = { port = it.filter(Char::isDigit).take(5) },
-                        label = { Text(strings.portLabel) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("manual_port_input")
-                    )
-                    OutlinedTextField(
-                        value = pin,
-                        onValueChange = { pin = it.filter(Char::isDigit).take(4) },
-                        label = { Text(strings.pinLabel) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("manual_pin_input")
-                    )
-                }
+                OutlinedTextField(
+                    value = port,
+                    onValueChange = { port = it.filter(Char::isDigit).take(5) },
+                    label = { Text(strings.portLabel) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("manual_port_input")
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -490,12 +482,12 @@ fun ManualConnectDialog(
                     }
                     Spacer(modifier = Modifier.size(8.dp))
                     Button(
-                        onClick = { onConfirm(ip, port, pin) },
+                        onClick = { onConfirm(ip, port, "") },
                         shape = CircleShape,
                         modifier = Modifier.testTag("manual_connect_submit_button")
                     ) {
                         Text(
-                            if (hasSelectedFiles && pin.length == 4) {
+                            if (hasSelectedFiles) {
                                 strings.connectAndSend
                             } else {
                                 strings.addDeviceAction
@@ -780,6 +772,242 @@ fun ConnectivityPromptDialog(
                         modifier = Modifier.testTag("prompt_connectivity_later_button")
                     ) {
                         Text(strings.laterAction)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TransferCompleteDialog(
+    summary: TransferCompleteSummary,
+    strings: FastShareStrings,
+    onViewHistory: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val fastShareColors = LocalFastShareColors.current
+    val doneCount = summary.succeededCount
+    val countLabel = when (summary.direction) {
+        TransferDirection.SENT -> if (doneCount == 1) strings.fileSentSummaryLabel else strings.filesSentSummaryLabel
+        TransferDirection.RECEIVED -> if (doneCount == 1) strings.fileReceivedSummaryLabel else strings.filesReceivedSummaryLabel
+    }
+    val summaryMeta = buildString {
+        append("$doneCount $countLabel • ${FormatUtils.formatFileSize(summary.totalBytes)}")
+        if (summary.averageSpeedBytesPerSec > 0L) {
+            append(" • ${FormatUtils.formatSpeed(summary.averageSpeedBytesPerSec)}")
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 500.dp)
+                .padding(horizontal = 18.dp)
+                .testTag("transfer_complete_dialog"),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
+            shadowElevation = 18.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(CircleShape)
+                            .background(fastShareColors.success.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.Check,
+                            contentDescription = null,
+                            tint = fastShareColors.success,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.transferCompleteTitle,
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = summary.peerName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = fastShareColors.pill,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = summaryMeta,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = fastShareColors.onPill,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+
+                if (summary.failedCount > 0) {
+                    Text(
+                        text = strings.someFilesFailedNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                // Scrollable complete file list so all transferred files (even 10+) are fully visible
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    summary.files.forEachIndexed { index, item ->
+                        val isDone = item.status == TransferStatus.DONE
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = fastShareColors.cardHigh,
+                            border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isDone) {
+                                                fastShareColors.success.copy(alpha = 0.16f)
+                                            } else {
+                                                MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
+                                            }
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (isDone) FastShareIcons.Check else FastShareIcons.Close,
+                                        contentDescription = null,
+                                        tint = if (isDone) fastShareColors.success else MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${index + 1}. ${item.fileName}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = FormatUtils.formatFileSize(item.sizeBytes),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isDone) {
+                                        fastShareColors.pill
+                                    } else {
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.18f)
+                                    }
+                                ) {
+                                    Text(
+                                        text = when (item.status) {
+                                            TransferStatus.DONE -> strings.statusDone
+                                            TransferStatus.CANCELLED -> strings.statusCancelled
+                                            TransferStatus.FAILED -> strings.statusFailed
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isDone) fastShareColors.onPill else MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilledTonalButton(
+                        onClick = onViewHistory,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = fastShareColors.pill,
+                            contentColor = fastShareColors.onPill
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("transfer_complete_view_history_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.History,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            text = strings.viewHistoryAction,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Button(
+                        onClick = onDismiss,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("transfer_complete_done_button")
+                    ) {
+                        Text(
+                            text = strings.doneAction,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

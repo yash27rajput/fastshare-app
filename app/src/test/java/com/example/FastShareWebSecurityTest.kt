@@ -287,4 +287,77 @@ class FastShareWebSecurityTest {
         }
         assertTrue("Path traversal outside baseDir must throw SecurityException", blocked)
     }
+
+    @Test
+    fun `logout revokes issued download tickets and range ticket reuse is capped`() {
+        val fakeClock = AtomicLong(2_000_000L)
+        val auth = WebAuthManager(clock = { fakeClock.get() })
+        val authRes = auth.authenticateWebPin("192.168.1.55", "1357", "1357") as PinAuthResult.Success
+        val token = authRes.token
+
+        val ticket1 = auth.issueDownloadTicket(token, "file_a", "192.168.1.55")
+        assertNotNull(ticket1)
+
+        // Revoking the issuing session immediately invalidates its download tickets
+        auth.revokeSession(token)
+        assertFalse(auth.validateDownloadTicket(ticket1, "file_a", "192.168.1.55", consume = false))
+
+        // Re-authenticate and verify Range requests are bounded to 8 uses
+        val authRes2 = auth.authenticateWebPin("192.168.1.55", "1357", "1357") as PinAuthResult.Success
+        val ticket2 = auth.issueDownloadTicket(authRes2.token, "file_b", "192.168.1.55")
+        assertNotNull(ticket2)
+        for (i in 1..8) {
+            assertTrue("Range hit $i should succeed", auth.validateDownloadTicket(ticket2, "file_b", "192.168.1.55", consume = false))
+        }
+        assertFalse("9th range hit must be rejected", auth.validateDownloadTicket(ticket2, "file_b", "192.168.1.55", consume = false))
+    }
+
+    @Test
+    fun `web server sets CSP header and rejects oversized request lines and header lines`() {
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "2468" },
+            getDeviceName = { "HardenedWeb" },
+            isAutoAccept = { true },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            onTransferCompleted = {}
+        )
+        server = srv
+        val (_, httpPort) = srv.start()
+
+        val conn = (URL("http://127.0.0.1:$httpPort/").openConnection() as HttpURLConnection)
+        assertEquals(200, conn.responseCode)
+        val csp = conn.getHeaderField("Content-Security-Policy")
+        assertNotNull("Content-Security-Policy header must be set", csp)
+        assertTrue(csp.contains("frame-ancestors 'none'"))
+        conn.disconnect()
+
+        // Oversized HTTP request line (> 4096 bytes) must receive 414 URI Too Long
+        java.net.Socket("127.0.0.1", httpPort).use { sock ->
+            sock.soTimeout = 5_000
+            val out = sock.getOutputStream()
+            val hugePath = "/a" + "b".repeat(5000)
+            out.write("GET $hugePath HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+            val statusLine = sock.getInputStream().bufferedReader().readLine()
+            assertNotNull(statusLine)
+            assertTrue("Expected 414 status, got: $statusLine", statusLine.contains("414"))
+        }
+
+        // Oversized HTTP header line (> 4096 bytes) must receive 431 Request Header Fields Too Large
+        java.net.Socket("127.0.0.1", httpPort).use { sock ->
+            sock.soTimeout = 5_000
+            val out = sock.getOutputStream()
+            val hugeHeader = "X-Huge: " + "z".repeat(5000)
+            out.write("GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n$hugeHeader\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+            val statusLine = sock.getInputStream().bufferedReader().readLine()
+            assertNotNull(statusLine)
+            assertTrue("Expected 431 status, got: $statusLine", statusLine.contains("431"))
+        }
+    }
 }
+

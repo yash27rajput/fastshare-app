@@ -238,7 +238,6 @@ fun LaunchSplashOverlay(
                             scaleX = combinedScale
                             scaleY = combinedScale
                         }
-                        .clip(RoundedCornerShape(24.dp))
                 )
             }
 

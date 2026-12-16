@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -48,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,10 +105,8 @@ fun FastShareTopBar(
             Image(
                 painter = painterResource(id = R.drawable.fast_share_logo),
                 contentDescription = strings.appTitle,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(36.dp)
             )
             Text(
                 text = strings.appTitle,
@@ -211,12 +211,12 @@ fun FastShareCard(
     val fastShareColors = LocalFastShareColors.current
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(24.dp),
         color = fastShareColors.card,
         border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
         shadowElevation = fastShareColors.cardShadowElevation
     ) {
-        Box(modifier = Modifier.padding(18.dp)) {
+        Box(modifier = Modifier.padding(20.dp)) {
             content()
         }
     }
@@ -251,19 +251,45 @@ fun ActiveTransferBanner(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     val headerText = if (transfer.isResuming) {
                         "$title • ${strings.resumingBadge}"
                     } else {
                         title
                     }
-                    Text(
-                        text = headerText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = fastShareColors.onPill.copy(alpha = 0.85f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = headerText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = fastShareColors.onPill.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (transfer.totalFiles > 1) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                                modifier = Modifier.testTag("active_transfer_queue_badge")
+                            ) {
+                                Text(
+                                    text = "${strings.fileQueueLabel} ${transfer.currentFileIndex}/${transfer.totalFiles}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = transfer.fileName,
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -356,7 +382,8 @@ fun FloatingCurvedNavDock(
     selectedTab: ShareTab,
     strings: FastShareStrings,
     onSelectTab: (ShareTab) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pageProgress: Float? = null
 ) {
     val fastShareColors = LocalFastShareColors.current
     val selectedIndex = when (selectedTab) {
@@ -385,7 +412,7 @@ fun FloatingCurvedNavDock(
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
                 val tabWidth = maxWidth / 3
-                val indicatorOffsetX by animateDpAsState(
+                val animatedOffsetX by animateDpAsState(
                     targetValue = tabWidth * selectedIndex,
                     animationSpec = spring(
                         dampingRatio = 0.72f,
@@ -393,6 +420,11 @@ fun FloatingCurvedNavDock(
                     ),
                     label = "dockSlidingIndicatorX"
                 )
+                val indicatorOffsetX = if (pageProgress != null) {
+                    tabWidth * pageProgress.coerceIn(0f, 2f)
+                } else {
+                    animatedOffsetX
+                }
 
                 // Smooth sliding active pill behind the selected tab
                 Box(
@@ -686,15 +718,17 @@ fun TwoWayWebShareCard(
     sharedFilesCount: Int,
     onCopyWebUrl: (String) -> Unit,
     onToggleServer: () -> Unit,
+    onRegeneratePin: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val fastShareColors = LocalFastShareColors.current
     val primaryColor = MaterialTheme.colorScheme.primary
     val hasLiveWeb = localIp != null && isServerActive && httpPort > 0
     val webUrl = if (hasLiveWeb) "http://$localIp:$httpPort" else null
+    var showWebPin by rememberSaveable { mutableStateOf(false) }
 
     FastShareCard(modifier = modifier.testTag("two_way_web_share_card")) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -711,13 +745,13 @@ fun TwoWayWebShareCard(
                         imageVector = FastShareIcons.Language,
                         contentDescription = null,
                         tint = fastShareColors.onPill,
-                        modifier = Modifier.size(21.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = strings.webShareCardTitle,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -739,40 +773,19 @@ fun TwoWayWebShareCard(
                     border = BorderStroke(1.dp, fastShareColors.innerOutline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
+                    Text(
+                        text = webUrl,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = primaryColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = webUrl,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontFamily = MonoFontFamily,
-                                fontWeight = FontWeight.SemiBold
-                            ),
-                            color = primaryColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            shape = CircleShape,
-                            color = fastShareColors.pill
-                        ) {
-                            Text(
-                                text = "${strings.pinPrefix} $sessionPin",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = MonoFontFamily,
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = fastShareColors.onPill,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    )
                 }
 
                 if (sharedFilesCount > 0) {
@@ -783,24 +796,111 @@ fun TwoWayWebShareCard(
                     )
                 }
 
-                Button(
-                    onClick = { onCopyWebUrl(webUrl) },
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = primaryColor,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("web_share_copy_pill")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = FastShareIcons.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.size(6.dp))
-                    Text(strings.copyLink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Button(
+                        onClick = { onCopyWebUrl(webUrl) },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = primaryColor,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("web_share_copy_pill")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(strings.copyLink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    Surface(
+                        onClick = { showWebPin = !showWebPin },
+                        shape = CircleShape,
+                        color = fastShareColors.cardHigh,
+                        border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("toggle_web_pin_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = FastShareIcons.Lock,
+                                contentDescription = stringResource(R.string.cd_toggle_pin_visibility),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = if (showWebPin) strings.hideWebPinAction else strings.showWebPinAction,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = showWebPin) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = fastShareColors.cardHigh,
+                        border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("web_pin_reveal_row")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = strings.pinPrefix,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = sessionPin,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 2.sp
+                                    ),
+                                    color = primaryColor
+                                )
+                            }
+                            if (onRegeneratePin != null) {
+                                IconButton(
+                                    onClick = onRegeneratePin,
+                                    modifier = Modifier.testTag("refresh_pin_button")
+                                ) {
+                                    Icon(
+                                        imageVector = FastShareIcons.Refresh,
+                                        contentDescription = stringResource(R.string.cd_refresh_pin),
+                                        tint = primaryColor,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             } else if (localIp != null && !isServerActive) {
                 Button(

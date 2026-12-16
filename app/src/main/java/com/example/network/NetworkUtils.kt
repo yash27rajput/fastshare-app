@@ -11,12 +11,15 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.webkit.MimeTypeMap
 import androidx.core.net.toUri
 import com.example.model.SelectedFileItem
 import java.io.File
 import java.io.FileInputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 data class NetworkConnectivityStatus(
@@ -134,8 +137,63 @@ object NetworkUtils {
         return if (base.isBlank() || base == "." || base == "..") {
             "received_${System.currentTimeMillis()}.bin"
         } else {
-            base.take(160)
+            base.take(240)
         }
+    }
+
+    /**
+     * Resolves an accurate MIME type from [fileName]'s extension when [providedMime] is blank
+     * or generic ("application/octet-stream"), preventing MediaStore / SAF from appending ".bin".
+     */
+    fun resolveMimeTypeForFileName(fileName: String, providedMime: String?): String {
+        val cleaned = providedMime?.trim()?.lowercase(Locale.US).orEmpty()
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        if (cleaned.isNotBlank() &&
+            cleaned != "application/octet-stream" &&
+            cleaned != "*/*"
+        ) {
+            return cleaned
+        }
+        if (ext.isNotBlank()) {
+            val mapped = when (ext) {
+                "jpg", "jpeg" -> "image/jpeg"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "bmp" -> "image/bmp"
+                "heic" -> "image/heic"
+                "heif" -> "image/heif"
+                "mp4" -> "video/mp4"
+                "mkv" -> "video/x-matroska"
+                "webm" -> "video/webm"
+                "mov" -> "video/quicktime"
+                "avi" -> "video/x-msvideo"
+                "3gp" -> "video/3gpp"
+                "mp3" -> "audio/mpeg"
+                "wav" -> "audio/wav"
+                "ogg" -> "audio/ogg"
+                "flac" -> "audio/flac"
+                "m4a" -> "audio/mp4"
+                "aac" -> "audio/aac"
+                "apk" -> "application/vnd.android.package-archive"
+                "zip" -> "application/zip"
+                "rar" -> "application/vnd.rar"
+                "7z" -> "application/x-7z-compressed"
+                "pdf" -> "application/pdf"
+                "txt" -> "text/plain"
+                "csv" -> "text/csv"
+                "json" -> "application/json"
+                "doc" -> "application/msword"
+                "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                "xls" -> "application/vnd.ms-excel"
+                "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                "ppt" -> "application/vnd.ms-powerpoint"
+                "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            }
+            if (!mapped.isNullOrBlank()) return mapped
+        }
+        return "application/octet-stream"
     }
 
     /**
@@ -226,7 +284,7 @@ object NetworkUtils {
         customTreeUriString: String?
     ): String {
         val safeName = sanitizeFileName(displayName)
-        val safeMime = mimeType.ifBlank { "application/octet-stream" }
+        val safeMime = resolveMimeTypeForFileName(safeName, mimeType)
 
         if (!customTreeUriString.isNullOrBlank()) {
             var createdUri: Uri? = null
@@ -236,6 +294,8 @@ object NetworkUtils {
                     treeUri,
                     DocumentsContract.getTreeDocumentId(treeUri)
                 )
+                // If file already includes an extension, pass exact mime (or octet-stream if unknown)
+                // so SAF keeps the exact filename without appending duplicate extensions.
                 createdUri = DocumentsContract.createDocument(
                     context.contentResolver,
                     parentDocUri,
@@ -291,9 +351,16 @@ object NetworkUtils {
         val resolver = context.contentResolver
         var insertedUri: Uri? = null
         return try {
+            val safeName = sanitizeFileName(displayName)
+            val resolvedMime = resolveMimeTypeForFileName(safeName, mimeType)
+            val hasExtension = safeName.substringAfterLast('.', "").isNotBlank() && safeName.contains('.')
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, sanitizeFileName(displayName))
-                put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                // When DISPLAY_NAME already includes an extension, omit MIME_TYPE so Android
+                // MediaStore preserves the exact original filename without rewriting or appending extensions.
+                if (!hasExtension) {
+                    put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                }
                 put(
                     MediaStore.Downloads.RELATIVE_PATH,
                     "${Environment.DIRECTORY_DOWNLOADS}/FastShare"
@@ -328,31 +395,75 @@ object NetworkUtils {
     fun resolveSelectedFile(context: Context, uri: Uri): SelectedFileItem? {
         return try {
             val resolver = context.contentResolver
-            var displayName = "file_${System.currentTimeMillis()}"
+            var displayName: String? = null
             var sizeBytes = 0L
-            resolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameIdx >= 0) {
-                        cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let {
-                            displayName = it
-                        }
-                    }
-                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                        sizeBytes = cursor.getLong(sizeIdx)
-                    }
+
+            if ("file".equals(uri.scheme, ignoreCase = true)) {
+                val file = uri.path?.let { File(it) }
+                if (file != null && file.name.isNotBlank()) {
+                    displayName = file.name
+                    if (file.exists()) sizeBytes = file.length()
                 }
             }
+
+            if (displayName.isNullOrBlank() || sizeBytes <= 0L) {
+                try {
+                    resolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (nameIdx >= 0 && displayName.isNullOrBlank()) {
+                                cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let {
+                                    displayName = it
+                                }
+                            }
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx) && sizeBytes <= 0L) {
+                                sizeBytes = cursor.getLong(sizeIdx)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Some providers reject custom projections; try fallback below
+                }
+            }
+
+            if (displayName.isNullOrBlank()) {
+                val rawSegment = uri.lastPathSegment?.let { seg ->
+                    runCatching { URLDecoder.decode(seg, StandardCharsets.UTF_8.name()) }.getOrDefault(seg)
+                }
+                val extracted = rawSegment
+                    ?.substringAfterLast(':')
+                    ?.substringAfterLast('/')
+                    ?.substringAfterLast('\\')
+                    ?.trim()
+                if (!extracted.isNullOrBlank() && extracted.contains('.')) {
+                    displayName = extracted
+                }
+            }
+
+            val rawMime = runCatching { resolver.getType(uri) }.getOrNull()
+            val finalName = if (!displayName.isNullOrBlank()) {
+                sanitizeFileName(displayName)
+            } else {
+                val guessedExt = rawMime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+                if (!guessedExt.isNullOrBlank()) {
+                    "file_${System.currentTimeMillis()}.$guessedExt"
+                } else {
+                    "file_${System.currentTimeMillis()}"
+                }
+            }
+
             if (sizeBytes <= 0L) {
-                resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                    if (afd.length > 0L) sizeBytes = afd.length
+                runCatching {
+                    resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        if (afd.length > 0L) sizeBytes = afd.length
+                    }
                 }
             }
             if (sizeBytes <= 0L) {
@@ -368,10 +479,10 @@ object NetworkUtils {
                     sizeBytes = total
                 }
             }
-            val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+            val mimeType = resolveMimeTypeForFileName(finalName, rawMime)
             SelectedFileItem(
                 uri = uri,
-                displayName = sanitizeFileName(displayName),
+                displayName = finalName,
                 sizeBytes = sizeBytes.coerceAtLeast(0L),
                 mimeType = mimeType
             )

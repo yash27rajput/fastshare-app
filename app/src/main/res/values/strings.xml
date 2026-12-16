@@ -12,4 +12,5 @@
     <string name="cd_nav_send">Send tab</string>
     <string name="cd_nav_history">History tab</string>
     <string name="cd_choose_save_folder">Choose save folder</string>
+    <string name="cd_toggle_pin_visibility">Toggle Web PIN visibility</string>
 </resources>

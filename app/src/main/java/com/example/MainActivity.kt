@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
@@ -12,18 +13,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,6 +32,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,6 +74,7 @@ import com.example.ui.components.FloatingCurvedNavDock
 import com.example.ui.components.ManualConnectDialog
 import com.example.ui.components.PinEntryDialog
 import com.example.ui.components.SettingsModalDialog
+import com.example.ui.components.TransferCompleteDialog
 import com.example.ui.components.FastShareNavigationRail
 import com.example.ui.components.FastShareTopBar
 import com.example.ui.components.LaunchSplashOverlay
@@ -86,21 +84,85 @@ import com.example.ui.screens.SendTabContent
 import com.example.ui.theme.FastShareTheme
 import com.example.viewmodel.FastShareViewModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    private val pendingSharedUris = MutableStateFlow<List<Uri>>(emptyList())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleIncomingShareIntent(intent)
         setContent {
-            FastShareApp()
+            FastShareApp(
+                incomingSharedUris = pendingSharedUris,
+                onConsumeIncomingSharedUris = { pendingSharedUris.value = emptyList() }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        val uris = extractSharedUris(intent)
+        if (uris.isNotEmpty()) {
+            pendingSharedUris.value = uris
+        }
+    }
+
+    companion object {
+        @Suppress("DEPRECATION")
+        fun extractSharedUris(intent: Intent?): List<Uri> {
+            if (intent == null) return emptyList()
+            val action = intent.action ?: return emptyList()
+            val uris = linkedSetOf<Uri>()
+
+            when (action) {
+                Intent.ACTION_SEND -> {
+                    val singleUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (singleUri != null) uris.add(singleUri)
+                }
+
+                Intent.ACTION_SEND_MULTIPLE -> {
+                    val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                    }
+                    list?.filterNotNull()?.let { uris.addAll(it) }
+                }
+
+                else -> return emptyList()
+            }
+
+            if (uris.isEmpty()) {
+                val clip = intent.clipData
+                if (clip != null) {
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                    }
+                }
+            }
+            return uris.toList()
         }
     }
 }
 
 @Composable
 fun FastShareApp(
-    viewModel: FastShareViewModel = viewModel()
+    viewModel: FastShareViewModel = viewModel(),
+    incomingSharedUris: StateFlow<List<Uri>>? = null,
+    onConsumeIncomingSharedUris: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -127,6 +189,7 @@ fun FastShareApp(
     val showClearHistory by viewModel.showClearHistoryDialog.collectAsStateWithLifecycle()
     val showConnectivityPrompt by viewModel.showConnectivityPrompt.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val transferCompleteSummary by viewModel.transferCompleteSummary.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     // Re-check real Wi-Fi / Hotspot state immediately whenever user returns from system settings
@@ -152,6 +215,14 @@ fun FastShareApp(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var minSplashElapsed by remember { mutableStateOf(false) }
+    val sharedUris by (incomingSharedUris?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(emptyList()) })
+    LaunchedEffect(sharedUris) {
+        if (sharedUris.isNotEmpty()) {
+            minSplashElapsed = true
+            viewModel.onExternalFilesShared(sharedUris)
+            onConsumeIncomingSharedUris()
+        }
+    }
     LaunchedEffect(Unit) {
         delay(950L)
         minSplashElapsed = true
@@ -202,9 +273,9 @@ fun FastShareApp(
         viewModel.onFilesPicked(uris)
     }
 
-    // Zero-permission Android Photo Picker for images/videos
+    // Zero-permission SAF image/video picker — preserves exact original filenames (unlike Photo Picker's numeric IDs)
     val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia()
+        contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         viewModel.onFilesPicked(uris)
     }
@@ -222,6 +293,28 @@ fun FastShareApp(
                 // Best-effort persistable grant
             }
             viewModel.onSaveFolderSelected(treeUri)
+        }
+    }
+
+    val pagerState = rememberPagerState(
+        initialPage = selectedTab.ordinal,
+        pageCount = { ShareTab.entries.size }
+    )
+    LaunchedEffect(selectedTab) {
+        if (pagerState.currentPage != selectedTab.ordinal) {
+            pagerState.animateScrollToPage(selectedTab.ordinal)
+        }
+    }
+    LaunchedEffect(pagerState.settledPage) {
+        val swipedTab = ShareTab.entries[pagerState.settledPage]
+        if (swipedTab != selectedTab) {
+            viewModel.selectTab(swipedTab)
+        }
+    }
+    val dockPageProgress by remember {
+        derivedStateOf {
+            (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                .coerceIn(0f, (ShareTab.entries.size - 1).toFloat())
         }
     }
 
@@ -250,7 +343,8 @@ fun FastShareApp(
                         FloatingCurvedNavDock(
                             selectedTab = selectedTab,
                             strings = strings,
-                            onSelectTab = viewModel::selectTab
+                            onSelectTab = viewModel::selectTab,
+                            pageProgress = dockPageProgress
                         )
                     }
                 }
@@ -271,46 +365,29 @@ fun FastShareApp(
                         )
                     }
 
-                    Box(
+                    HorizontalPager(
+                        state = pagerState,
+                        beyondViewportPageCount = 1,
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxHeight(),
-                        contentAlignment = Alignment.TopCenter
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .widthIn(max = if (isExpandedTablet) 1080.dp else 640.dp)
-                                .verticalScroll(rememberScrollState())
-                                .then(if (isWideScreen) Modifier.navigationBarsPadding() else Modifier)
-                                .padding(
-                                    horizontal = if (isWideScreen) 24.dp else 16.dp,
-                                    vertical = 8.dp
-                                )
+                            .fillMaxHeight()
+                    ) { page ->
+                        val tab = ShareTab.entries[page]
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.TopCenter
                         ) {
-                            AnimatedContent(
-                                targetState = selectedTab,
-                                transitionSpec = {
-                                    val movingForward = targetState.ordinal >= initialState.ordinal
-                                    val enterOffset: (Int) -> Int = { width ->
-                                        if (movingForward) (width * 0.08f).toInt() else -(width * 0.08f).toInt()
-                                    }
-                                    val exitOffset: (Int) -> Int = { width ->
-                                        if (movingForward) -(width * 0.06f).toInt() else (width * 0.06f).toInt()
-                                    }
-                                    (fadeIn(tween(240, easing = FastOutSlowInEasing)) +
-                                        slideInHorizontally(
-                                            animationSpec = tween(260, easing = FastOutSlowInEasing),
-                                            initialOffsetX = enterOffset
-                                        )) togetherWith
-                                        (fadeOut(tween(180, easing = FastOutSlowInEasing)) +
-                                            slideOutHorizontally(
-                                                animationSpec = tween(220, easing = FastOutSlowInEasing),
-                                                targetOffsetX = exitOffset
-                                            ))
-                                },
-                                label = "tabSlideTransition"
-                            ) { tab ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .widthIn(max = if (isExpandedTablet) 1080.dp else 640.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .then(if (isWideScreen) Modifier.navigationBarsPadding() else Modifier)
+                                    .padding(
+                                        horizontal = if (isWideScreen) 24.dp else 16.dp,
+                                        vertical = 8.dp
+                                    )
+                            ) {
                                 when (tab) {
                                     ShareTab.RECEIVE -> ReceiveTabContent(
                                         settings = settings,
@@ -354,11 +431,7 @@ fun FastShareApp(
                                             documentPickerLauncher.launch(arrayOf("*/*"))
                                         },
                                         onPickPhotos = {
-                                            photoPickerLauncher.launch(
-                                                PickVisualMediaRequest(
-                                                    ActivityResultContracts.PickVisualMedia.ImageAndVideo
-                                                )
-                                            )
+                                            photoPickerLauncher.launch(arrayOf("image/*", "video/*"))
                                         },
                                         onRemoveFile = viewModel::removeSelectedFile,
                                         onClearFiles = viewModel::clearSelectedFiles,
@@ -389,8 +462,8 @@ fun FastShareApp(
                                         onRequestClearAll = viewModel::requestClearHistory
                                     )
                                 }
+                                Spacer(modifier = Modifier.height(24.dp))
                             }
-                            Spacer(modifier = Modifier.height(24.dp))
                         }
                     }
                 }
@@ -442,6 +515,15 @@ fun FastShareApp(
                 )
             }
 
+            transferCompleteSummary?.let { summary ->
+                TransferCompleteDialog(
+                    summary = summary,
+                    strings = strings,
+                    onViewHistory = viewModel::openHistoryFromSummary,
+                    onDismiss = viewModel::dismissTransferCompleteSummary
+                )
+            }
+
             AnimatedVisibility(
                 visible = showLaunchSplash,
                 exit = fadeOut(animationSpec = tween(380)) +
@@ -467,12 +549,20 @@ private fun openReceivedFile(context: Context, entry: TransferHistoryEntity): Bo
         val uri = if (location.startsWith("content://")) {
             location.toUri()
         } else {
-            val file = File(location)
-            if (!file.exists()) return false
+            val receivedRoot = File(context.filesDir, "ReceivedFiles")
+            val partialRoot = File(receivedRoot, ".partial").canonicalPath
+            val candidate = NetworkUtils.ensureFileInsideDir(receivedRoot, File(location))
+            val canonicalCandidate = candidate.canonicalPath
+            if (!candidate.exists() || !candidate.isFile ||
+                canonicalCandidate == partialRoot ||
+                canonicalCandidate.startsWith(partialRoot + File.separator)
+            ) {
+                return false
+            }
             FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
-                file
+                candidate
             )
         }
         val resolvedMime = when {

@@ -1,6 +1,6 @@
 # Fast Share — Android Source Project (Advanced Edition)
 
-Fast Share is a local-network Android file-sharing application built with Kotlin and Jetpack Compose. It supports nearby-device NSD discovery, QR and manual IP pairing, high-speed streaming TCP file transfers with verified byte-offset resume and SHA-256 integrity checking, two-way browser-based Web Sharing over local Wi-Fi/Hotspot, background Foreground Service transfers, Room transfer history, and bilingual (Gujarati / English) UI.
+Fast Share is a local-network Android file-sharing application built with Kotlin and Jetpack Compose. It supports nearby-device NSD discovery, manual IP pairing, high-speed streaming TCP file transfers with checkpointed prefix+tail SHA-256 partial resume and full-file SHA-256 verification, two-way browser-based Web Sharing over local Wi-Fi/Hotspot, background Foreground Service transfers, Room transfer history, and a bilingual (Gujarati / English) UI.
 
 ---
 
@@ -12,6 +12,7 @@ Fast Share is a local-network Android file-sharing application built with Kotlin
 - **Compile SDK:** API 36 (`minorApiLevel = 1`)
 - **Target SDK:** API 36 (Android 16)
 - **Required JDK:** **JDK 21** (Temurin 21 LTS or equivalent — required by Robolectric `4.16.1` for API 36 tests)
+- **External Cloud Dependencies:** None (100% local-network; unused Firebase, Google Services, Secrets, and Gemini references removed)
 
 ---
 
@@ -27,49 +28,68 @@ Fast Share is a local-network Android file-sharing application built with Kotlin
      -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
    ```
 
-### 1. Clean Previous Build Outputs
-```bash
-./gradlew clean
-```
-
-### 2. Run All 4 Automated Robolectric Unit Test Classes
+### 1. Run All 5 Automated Robolectric Unit Test Classes (42 Tests)
 ```bash
 ./gradlew :app:testDebugUnitTest
 ```
 *(Optional offline mode: if you pre-cached `android-all-instrumented-16-robolectric-13921718-i7.jar`, export `ROBOLECTRIC_DEPENDENCY_DIR=/path/to/16-robolectric-13921718-i7` before running tests.)*
 
-### 3. Build the Debug APK
+Test suites included:
+- `ExampleRobolectricTest` — App resources, SmartPerformanceEngine defaults, formatting, connectivity status, IPv4 validation.
+- `FastShareDatabaseAndSecurityTest` — Room deduplication, `MIGRATION_1_2`, session cleanup, FileProvider strict scoping, backup/extraction allowlist XML verification, API 24–36 permission checks, Foreground Service lifecycle, and NSD lifecycle safety.
+- `FastShareTransferTest` — Streaming TCP transfers, SHA-256 corruption rejection, atomic prefix+tail partial resume & unverified tail truncation, zero-byte & multi-file transfers, cancellation, reconnect retry, size limits, direct peer sharing, and Slowloris resistance.
+- `FastShareUiAndCompatibilityTest` — Send/Receive/History UI flows, swipe tabs, share intent filename preservation, manual IP connect, hidden Web Share PIN toggle, and bilingual switching.
+- `FastShareWebSecurityTest` — PIN brute-force lockout, sliding-window rate limits, Bearer token IP binding & expiration, session-bound download ticket revocation, Range reuse capping, CSP & HTTP security headers, path traversal confinement, and oversized request/header rejection (`414`/`431`).
+
+### 2. Build the Debug APK
 ```bash
 ./gradlew :app:assembleDebug
 ```
 The signed Debug APK is generated at:
 `app/build/outputs/apk/debug/app-debug.apk`
 
-### 4. Release Signing
-Release builds require a valid signing keystore and environment variables `KEYSTORE_PATH`, `STORE_PASSWORD`, and `KEY_PASSWORD`. Never commit release keystores or passwords to version control.
+### 3. Release Verification & Signing
+- Verify Release R8 shrinking, resource optimization, and Lint Vital without upload keys:
+  ```bash
+  ./gradlew :app:minifyReleaseWithR8 :app:lintVitalRelease
+  ```
+- Signed Release APK builds (`./gradlew :app:assembleRelease`) require a valid upload keystore and environment variables `KEYSTORE_PATH`, `STORE_PASSWORD`, and `KEY_PASSWORD`. Never commit release keystores or passwords to version control.
 
 ---
 
 ## Architecture & Key Capabilities
 - **Streaming TCP Engine (`LocalShareServer` / `LocalShareClient`):**
-  - Buffered streaming I/O supporting arbitrarily large files without loading files into RAM (default unlimited; supports configurable max size limit).
-  - Pre-transfer storage space validation with safety margin and non-overwriting destination naming.
-  - Verified partial resume via `.meta` sidecars (`fileName`, `sizeBytes`, `prefixSha256`) and full-file SHA-256 verification on completion.
-  - Synchronized socket lifecycle cleanup and automatic network-recovery retry/resume.
+  - Tier-aware buffered streaming I/O (`128 KB` ceiling on low-end devices, `512 KB` on mid/high-end devices) supporting arbitrarily large files without loading files into RAM.
+  - Pre-transfer storage space validation with safety margin and non-overwriting destination naming that preserves exact original filenames.
+  - Atomic `.meta.tmp` -> `.meta` checkpoints every 4 MB storing `verifiedBytes`, prefix SHA-256, and 64 KB tail SHA-256; trims unverified trailing bytes before resuming and verifies full-file SHA-256 before finalizing.
+  - Handshake/PIN/rate-limit validation runs before acquiring the incoming upload gate so stalled unauthenticated sockets cannot starve valid transfers.
+  - Clear local-network routing diagnostics when Wi-Fi or mobile hotspot AP/client isolation blocks peer-to-peer reachability.
 - **Hardened Web Sharing (`WebAuthManager` / `WebPortalHtml`):**
   - Two-way browser upload and download over local Wi-Fi/Hotspot (`http://<device-ip>:8080`).
   - PIN authentication via `POST /api/auth` issuing expiring 32-byte random Bearer session tokens stored strictly in browser memory (never in URL query parameters or `sessionStorage`).
-  - Short-lived single-use download tickets (`POST /api/download-ticket`) for native browser downloads.
-  - Constant-time PIN verification, 5-attempt brute-force lockout (`429 Too Many Requests`), per-IP sliding-window rate limiting, canonical path confinement, and HTTP security headers.
-  - **Transport Note:** Local LAN Web Sharing runs over plaintext HTTP because browsers reject untrusted self-signed certificates on dynamic LAN IPs. Use Web Sharing only on trusted local networks.
+  - Short-lived session-bound download tickets (`POST /api/download-ticket`) automatically revoked on logout and capped for Range retries.
+  - Constant-time PIN verification, 5-attempt brute-force lockout (`429 Too Many Requests`), per-IP sliding-window rate limiting, canonical path confinement, strict line-length enforcement (`414`/`431`), and `Content-Security-Policy` + security headers.
+  - **Transport Boundary Note:** Local LAN Web Sharing runs over unencrypted HTTP on the local network because browsers reject untrusted self-signed certificates on ephemeral LAN IPs. Use Web Sharing only on trusted local Wi-Fi or hotspot networks.
+- **FileProvider & Backup Security:**
+  - `file_paths.xml` is strictly limited to `<files-path name="received_files" path="ReceivedFiles/" />`, and `openReceivedFile` enforces canonical path confinement while blocking `.partial` files.
+  - `backup_rules.xml` (API 24–30) and `data_extraction_rules.xml` (API 31+, `disableIfNoEncryptionCapabilities="true"`) use strict allowlist rules so only non-sensitive UI preferences are backed up while Room databases, peer IPs, partial transfer artifacts, and received files are excluded.
 - **Background Transfer Management (`TransferForegroundService`):**
   - `foregroundServiceType="dataSync"` Foreground Service with Android 8+ `NotificationChannel`, Android 13+ `POST_NOTIFICATIONS` handling, progress + Cancel notification action, and bounded `PARTIAL_WAKE_LOCK` released immediately when transfers end.
-- **Persistence (`FastShareDatabase` v2 + DataStore):**
+- **Persistence & Storage (`FastShareDatabase` v2 + DataStore):**
   - Explicit non-destructive Room `MIGRATION_1_2` preserving existing transfer history.
-  - Deduplicated transfer history (`transferKey` index) and persistent `transfer_sessions` resume state.
-  - Zero-permission SAF (`OpenMultipleDocuments`, `OpenDocumentTree`) and Android Photo Picker (`PickMultipleVisualMedia`).
+  - Zero-permission SAF (`OpenMultipleDocuments`, `OpenDocumentTree`) and MediaStore Downloads export (`Downloads/FastShare`) with zero broad storage permissions.
 
 ---
 
+## Audit & Verification Reports
+- `AUDIT_REPORT.md` — Complete A-to-Z source code audit summary
+- `BUG_FIX_REPORT.md` — Verified bugs fixed and root-cause analysis
+- `SECURITY_AUDIT.md` — Security hardening details and local-network threat boundary
+- `PERFORMANCE_REPORT.md` — Low-end Android optimization analysis
+- `TEST_REPORT.md` — Automated test suite results (5 classes, 42 tests)
+- `BUILD_REPORT.md` — Debug APK, Release R8/Lint Vital, and Release signing verification
+- `CHANGELOG.md` — Summary of all verified changes
+
 ## CI / Automated Builds
 - `.github/workflows/android.yml` — Automated JDK 21 CI workflow with HTTP 429 resilience, Robolectric SDK caching, unit tests, and Debug APK artifact uploads.
+

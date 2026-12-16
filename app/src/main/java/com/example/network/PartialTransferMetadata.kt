@@ -4,6 +4,7 @@ import android.util.Log
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 
@@ -13,16 +14,28 @@ data class PartialTransferMeta(
     val sizeBytes: Long,
     val prefixBytes: Long,
     val prefixSha256: String,
-    val createdAt: Long
+    val createdAt: Long,
+    val verifiedBytes: Long = 0L,
+    val tailOffset: Long = 0L,
+    val tailBytes: Long = 0L,
+    val tailSha256: String = ""
+)
+
+data class TailHashResult(
+    val offset: Long,
+    val length: Long,
+    val sha256: String
 )
 
 /**
  * Manages verified partial transfer metadata (.meta sidecars alongside .part files).
- * Prevents resuming into mismatched, truncated, or corrupted partial files.
+ * Uses atomic writes and prefix + tail SHA-256 checkpoints so transfers never resume
+ * blindly onto corrupted, truncated, or unverified trailing bytes.
  */
 object PartialTransferMetadata {
     private const val TAG = "PartialTransferMeta"
     const val PREFIX_HASH_MAX_BYTES = 256L * 1024L
+    const val TAIL_HASH_MAX_BYTES = 64L * 1024L
 
     fun metaFileFor(partialDir: File, safeId: String): File {
         return NetworkUtils.ensureFileInsideDir(partialDir, File(partialDir, "$safeId.meta"))
@@ -39,8 +52,14 @@ object PartialTransferMetadata {
         sizeBytes: Long,
         prefixBytes: Long,
         prefixSha256: String,
-        createdAt: Long = System.currentTimeMillis()
+        createdAt: Long = System.currentTimeMillis(),
+        verifiedBytes: Long = 0L,
+        tailOffset: Long = 0L,
+        tailBytes: Long = 0L,
+        tailSha256: String = ""
     ) {
+        val parent = metaFile.parentFile
+        val tmpFile = if (parent != null) File(parent, "${metaFile.name}.tmp") else null
         try {
             val json = JSONObject().apply {
                 put("transferId", transferId)
@@ -49,9 +68,27 @@ object PartialTransferMetadata {
                 put("prefixBytes", prefixBytes)
                 put("prefixSha256", prefixSha256)
                 put("createdAt", createdAt)
+                if (verifiedBytes > 0L) {
+                    put("verifiedBytes", verifiedBytes)
+                }
+                if (tailBytes > 0L && tailSha256.length == 64) {
+                    put("tailOffset", tailOffset)
+                    put("tailBytes", tailBytes)
+                    put("tailSha256", tailSha256)
+                }
             }
-            metaFile.writeText(json.toString(), StandardCharsets.UTF_8)
+            val payload = json.toString()
+            if (tmpFile != null) {
+                tmpFile.writeText(payload, StandardCharsets.UTF_8)
+                if (!tmpFile.renameTo(metaFile)) {
+                    metaFile.writeText(payload, StandardCharsets.UTF_8)
+                    tmpFile.delete()
+                }
+            } else {
+                metaFile.writeText(payload, StandardCharsets.UTF_8)
+            }
         } catch (e: Exception) {
+            tmpFile?.delete()
             Log.w(TAG, "Failed to write partial transfer metadata", e)
         }
     }
@@ -66,6 +103,10 @@ object PartialTransferMetadata {
             val prefixBytes = json.optLong("prefixBytes", -1L)
             val prefixSha256 = json.optString("prefixSha256", "")
             val createdAt = json.optLong("createdAt", 0L)
+            val verifiedBytes = json.optLong("verifiedBytes", 0L)
+            val tailOffset = json.optLong("tailOffset", 0L)
+            val tailBytes = json.optLong("tailBytes", 0L)
+            val tailSha256 = json.optString("tailSha256", "")
             if (transferId.isBlank() || fileName.isBlank() || sizeBytes <= 0L ||
                 prefixBytes <= 0L || prefixSha256.length != 64
             ) {
@@ -77,7 +118,11 @@ object PartialTransferMetadata {
                     sizeBytes = sizeBytes,
                     prefixBytes = prefixBytes,
                     prefixSha256 = prefixSha256,
-                    createdAt = createdAt
+                    createdAt = createdAt,
+                    verifiedBytes = verifiedBytes,
+                    tailOffset = tailOffset,
+                    tailBytes = tailBytes,
+                    tailSha256 = tailSha256
                 )
             }
         } catch (e: Exception) {
@@ -103,8 +148,42 @@ object PartialTransferMetadata {
         return hashed to hex
     }
 
+    fun computeTailSha256(
+        file: File,
+        verifiedLength: Long,
+        maxBytes: Long = TAIL_HASH_MAX_BYTES
+    ): TailHashResult? {
+        if (verifiedLength <= 0L || !file.exists() || file.length() < verifiedLength) return null
+        val tailLen = minOf(verifiedLength, maxBytes)
+        val tailOffset = (verifiedLength - tailLen).coerceAtLeast(0L)
+        return computeRangeSha256(file, tailOffset, tailLen)
+    }
+
+    fun computeRangeSha256(file: File, offset: Long, length: Long): TailHashResult? {
+        if (offset < 0L || length <= 0L || !file.exists() || file.length() < offset + length) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        var hashed = 0L
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            while (hashed < length) {
+                val toRead = minOf(buf.size.toLong(), length - hashed).toInt()
+                val read = raf.read(buf, 0, toRead)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+                hashed += read
+            }
+        }
+        if (hashed != length) return null
+        val hex = digest.digest().joinToString("") { "%02x".format(it) }
+        return TailHashResult(offset = offset, length = hashed, sha256 = hex)
+    }
+
     /**
      * Validates a candidate .part file against its .meta sidecar and expected file identity.
+     * Verifies prefix SHA-256 and, when checkpointed, verifiedBytes + tail SHA-256.
+     * If unverified trailing bytes exist beyond a valid verifiedBytes checkpoint, truncates
+     * safely back to verifiedBytes so the receiver never appends onto unverified data.
      * Returns the verified byte offset to resume from, or 0L if invalid/corrupted/mismatched.
      */
     fun validatePartialForResume(
@@ -144,19 +223,60 @@ object PartialTransferMetadata {
             return 0L
         }
 
+        val targetOffset = if (meta.verifiedBytes > 0L) {
+            if (meta.verifiedBytes >= expectedSizeBytes || meta.verifiedBytes < meta.prefixBytes) {
+                Log.w(TAG, "Partial metadata verifiedBytes out of bounds for id=$safeId; restarting")
+                return 0L
+            }
+            if (currentLen < meta.verifiedBytes) {
+                Log.w(TAG, "Partial file truncated below verifiedBytes checkpoint for id=$safeId; restarting")
+                return 0L
+            }
+            meta.verifiedBytes
+        } else {
+            currentLen
+        }
+
         return try {
             val (actualPrefixBytes, actualPrefixHash) = computePrefixSha256(partFile, meta.prefixBytes)
-            val hashMatches = actualPrefixBytes == meta.prefixBytes &&
+            val prefixMatches = actualPrefixBytes == meta.prefixBytes &&
                 MessageDigest.isEqual(
                     actualPrefixHash.toByteArray(StandardCharsets.UTF_8),
                     meta.prefixSha256.toByteArray(StandardCharsets.UTF_8)
                 )
-            if (hashMatches) {
-                currentLen
-            } else {
+            if (!prefixMatches) {
                 Log.w(TAG, "Partial file prefix SHA-256 corrupted for id=$safeId; discarding")
-                0L
+                return 0L
             }
+
+            if (meta.tailBytes > 0L && meta.tailSha256.length == 64) {
+                if (meta.tailOffset < 0L || meta.tailOffset + meta.tailBytes != targetOffset) {
+                    Log.w(TAG, "Partial tail range mismatch for id=$safeId; discarding")
+                    return 0L
+                }
+                val actualTail = computeRangeSha256(partFile, meta.tailOffset, meta.tailBytes)
+                val tailMatches = actualTail != null &&
+                    MessageDigest.isEqual(
+                        actualTail.sha256.toByteArray(StandardCharsets.UTF_8),
+                        meta.tailSha256.toByteArray(StandardCharsets.UTF_8)
+                    )
+                if (!tailMatches) {
+                    Log.w(TAG, "Partial file tail SHA-256 corrupted for id=$safeId; discarding")
+                    return 0L
+                }
+            }
+
+            if (currentLen > targetOffset) {
+                // Trim unverified trailing bytes written after the last checkpoint before resuming
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    raf.setLength(targetOffset)
+                }
+                if (partFile.length() != targetOffset) {
+                    return 0L
+                }
+            }
+
+            targetOffset
         } catch (e: Exception) {
             Log.w(TAG, "Failed verifying partial file for id=$safeId", e)
             0L
@@ -169,7 +289,9 @@ object PartialTransferMetadata {
         } catch (_: Exception) {
         }
         try {
-            metaFileFor(partialDir, safeId).delete()
+            val metaFile = metaFileFor(partialDir, safeId)
+            metaFile.delete()
+            File(partialDir, "${metaFile.name}.tmp").delete()
         } catch (_: Exception) {
         }
     }
@@ -191,8 +313,10 @@ object PartialTransferMetadata {
             partialDir.listFiles()?.forEach { file ->
                 if (!file.isFile) return@forEach
                 val name = file.name
-                if (!name.endsWith(".part") && !name.endsWith(".meta")) return@forEach
-                val baseId = name.substringBeforeLast('.')
+                if (!name.endsWith(".part") && !name.endsWith(".meta") && !name.endsWith(".meta.tmp")) {
+                    return@forEach
+                }
+                val baseId = name.removeSuffix(".tmp").substringBeforeLast('.')
                 if (baseId in activeIds) return@forEach
                 if (file.lastModified() < cutoff) {
                     if (file.delete()) deletedCount++
