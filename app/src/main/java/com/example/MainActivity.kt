@@ -48,7 +48,9 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -86,6 +88,7 @@ import com.example.viewmodel.FastShareViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -300,16 +303,25 @@ fun FastShareApp(
         initialPage = selectedTab.ordinal,
         pageCount = { ShareTab.entries.size }
     )
+    val currentSelectedTab by rememberUpdatedState(selectedTab)
     LaunchedEffect(selectedTab) {
         if (pagerState.currentPage != selectedTab.ordinal) {
             pagerState.animateScrollToPage(selectedTab.ordinal)
         }
     }
-    LaunchedEffect(pagerState.settledPage) {
-        val swipedTab = ShareTab.entries[pagerState.settledPage]
-        if (swipedTab != selectedTab) {
-            viewModel.selectTab(swipedTab)
+    LaunchedEffect(pagerState) {
+        snapshotFlow {
+            Triple(pagerState.settledPage, pagerState.currentPage, pagerState.isScrollInProgress)
         }
+            .distinctUntilChanged()
+            .collect { (settled, current, scrolling) ->
+                if (!scrolling && settled == current) {
+                    val settledTab = ShareTab.entries[settled]
+                    if (settledTab != currentSelectedTab) {
+                        viewModel.selectTab(settledTab)
+                    }
+                }
+            }
     }
     val dockPageProgress by remember {
         derivedStateOf {
@@ -580,6 +592,9 @@ private fun openReceivedFile(context: Context, entry: TransferHistoryEntity): Bo
         }
         val chooser = Intent.createChooser(intent, entry.fileName).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (context !is android.app.Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
         context.startActivity(chooser)
         true

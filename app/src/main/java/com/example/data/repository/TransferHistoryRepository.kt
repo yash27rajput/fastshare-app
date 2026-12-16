@@ -16,21 +16,29 @@ class TransferHistoryRepository(
     companion object {
         private const val TAG = "TransferHistoryRepo"
         private const val DEDUP_WINDOW_MS = 3_000L
+        private const val MAX_PENDING_PATH_UPDATES = 64
     }
 
     private val recordMutex = Mutex()
+    private val pendingPathUpdates = LinkedHashMap<String, String>()
 
     val historyFlow: Flow<List<TransferHistoryEntity>> = dao.observeAll()
 
     suspend fun recordTransfer(entry: TransferHistoryEntity): Long = recordMutex.withLock {
         try {
             if (entry.transferKey.isNotBlank()) {
-                val existing = dao.findByTransferKey(entry.transferKey)
+                val pendingPath = pendingPathUpdates.remove(entry.transferKey)
+                val resolvedEntry = if (pendingPath != null) {
+                    entry.copy(localFilePath = pendingPath)
+                } else {
+                    entry
+                }
+                val existing = dao.findByTransferKey(resolvedEntry.transferKey)
                 if (existing != null) {
                     // Replace/update the existing record for the same transferKey rather than duplicating
-                    return@withLock dao.insert(entry.copy(id = existing.id))
+                    return@withLock dao.insert(resolvedEntry.copy(id = existing.id))
                 }
-                return@withLock dao.insert(entry)
+                return@withLock dao.insert(resolvedEntry)
             }
 
             val since = (entry.timestamp - DEDUP_WINDOW_MS).coerceAtLeast(0L)
@@ -56,7 +64,17 @@ class TransferHistoryRepository(
     suspend fun updateLocalFilePath(transferKey: String, localFilePath: String) = recordMutex.withLock {
         if (transferKey.isBlank() || localFilePath.isBlank()) return@withLock
         try {
-            dao.updateLocalFilePathByTransferKey(transferKey, localFilePath)
+            val existing = dao.findByTransferKey(transferKey)
+            if (existing != null) {
+                dao.updateLocalFilePathByTransferKey(transferKey, localFilePath)
+            } else {
+                // Async export completed before recordTransfer inserted the row; buffer for immediate merge
+                if (pendingPathUpdates.size >= MAX_PENDING_PATH_UPDATES) {
+                    val oldestKey = pendingPathUpdates.entries.firstOrNull()?.key
+                    if (oldestKey != null) pendingPathUpdates.remove(oldestKey)
+                }
+                pendingPathUpdates[transferKey] = localFilePath
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to update localFilePath for transferKey=$transferKey", e)
         }

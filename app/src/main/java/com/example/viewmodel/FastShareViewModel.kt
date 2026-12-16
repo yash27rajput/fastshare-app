@@ -649,8 +649,10 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
             sendLifecycleMutex.withLock {
                 // Properly close and await cleanup of any previous transfer before starting a new one
                 val previous = sendJob
-                if (previous != null && previous.isActive) {
-                    shareClient.cancelActiveSend()
+                if (previous != null) {
+                    if (previous.isActive) {
+                        shareClient.cancelActiveSend()
+                    }
                     previous.cancelAndJoin()
                     _activeSend.value = null
                 }
@@ -658,6 +660,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                 activeSendSignature = requestSignature
                 nsdManager.stopDiscovery()
                 sendJob = viewModelScope.launch {
+                    val currentJob = coroutineContext[Job]
                     try {
                         var allDone = true
                         val myDeviceName = settings.value.deviceName.ifBlank {
@@ -779,7 +782,10 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                             _selectedFiles.value = emptyList()
                         }
                     } finally {
-                        _activeSend.value = null
+                        if (sendJob === currentJob) {
+                            _activeSend.value = null
+                            sendJob = null
+                        }
                         if (activeSendSignature == requestSignature) {
                             activeSendSignature = null
                         }
@@ -792,7 +798,6 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
     fun cancelActiveTransfer() {
         shareClient.cancelActiveSend()
         sendJob?.cancel()
-        sendJob = null
         activeSendSignature = null
         shareServer.cancelActiveTransfer()
         _activeSend.value = null

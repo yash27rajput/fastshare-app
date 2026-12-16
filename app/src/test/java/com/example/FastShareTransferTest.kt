@@ -800,5 +800,42 @@ class FastShareTransferTest {
             db.close()
         }
     }
+
+    @Test
+    fun `out of order updateLocalFilePath before recordTransfer preserves exported content uri`() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, FastShareDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val repo = TransferHistoryRepository(db.transferHistoryDao(), db.transferSessionDao())
+        try {
+            val transferKey = "recv:batch99:1:abc123"
+            val exportedUri = "content://media/external/downloads/1042"
+
+            // Simulate async MediaStore export finishing BEFORE recordTransfer inserts the initial row
+            repo.updateLocalFilePath(transferKey, exportedUri)
+
+            repo.recordTransfer(
+                TransferHistoryEntity(
+                    fileName = "receipt.pdf",
+                    sizeBytes = 4096L,
+                    speedBytesPerSec = 200_000L,
+                    direction = "RECEIVED",
+                    status = TransferStatus.DONE.name,
+                    peerName = "SenderPhone",
+                    peerIp = "192.168.43.10",
+                    protocol = "TCP",
+                    localFilePath = "/data/user/0/com.example/files/ReceivedFiles/receipt.pdf",
+                    mimeType = "application/pdf",
+                    transferKey = transferKey
+                )
+            )
+
+            val savedRow = db.transferHistoryDao().findByTransferKey(transferKey)
+            assertNotNull(savedRow)
+            assertEquals(exportedUri, savedRow!!.localFilePath)
+        } finally {
+            db.close()
+        }
+    }
 }
 
