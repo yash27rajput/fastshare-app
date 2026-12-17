@@ -19,25 +19,25 @@ import com.example.MainActivity
 import com.example.R
 import com.example.model.ActiveTransferState
 import com.example.model.FormatUtils
+import com.example.model.TransferCompleteSummary
 import com.example.model.TransferDirection
+import com.example.network.AndroidPermissionHelper
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Foreground Service keeping active file transfers alive during background/screen-off operation.
- *
- * Resource & compatibility discipline:
- * - Declares foregroundServiceType="dataSync" for Android 14+ (API 34+).
- * - Creates a low-importance notification channel on Android 8+ (API 26+).
- * - Acquires a bounded PARTIAL_WAKE_LOCK strictly during an active transfer and releases it
- *   immediately when the transfer finishes, cancels, or the service stops/destroys.
- * - Handles Android 12+ background start restrictions gracefully without crashing.
+ * Foreground Service & Notification helper keeping active file transfers alive during
+ * background/screen-off operation and posting completion alerts to the Android notification bar.
  */
 class TransferForegroundService : Service() {
 
     companion object {
         private const val TAG = "TransferFgService"
         const val CHANNEL_ID = "fast_share_transfer_channel"
+        const val COMPLETE_CHANNEL_ID = "fast_share_complete_channel"
         const val NOTIFICATION_ID = 4101
+        private const val COMPLETE_NOTIFICATION_ID_BASE = 4102
 
         const val ACTION_UPDATE_PROGRESS = "com.example.action.TRANSFER_UPDATE_PROGRESS"
         const val ACTION_STOP_TRANSFER = "com.example.action.TRANSFER_STOP"
@@ -49,12 +49,17 @@ class TransferForegroundService : Service() {
         const val EXTRA_TRANSFERRED_BYTES = "extra_transferred_bytes"
         const val EXTRA_TOTAL_BYTES = "extra_total_bytes"
         const val EXTRA_SPEED_BPS = "extra_speed_bps"
+        const val EXTRA_CURRENT_FILE_INDEX = "extra_current_file_index"
+        const val EXTRA_TOTAL_FILES = "extra_total_files"
+        const val EXTRA_IS_GUJARATI = "extra_is_gujarati"
+        const val EXTRA_OPEN_HISTORY = "extra_open_history"
 
         private const val WAKELOCK_TAG = "FastShare:TransferWakeLock"
         private const val WAKELOCK_TIMEOUT_MS = 10 * 60_000L
 
         private val cancelHandlerRef = AtomicReference<(() -> Unit)?>(null)
-        private val shouldRun = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val shouldRun = AtomicBoolean(false)
+        private val completionNotificationSeq = AtomicInteger(0)
 
         @Volatile
         private var isServiceRunning: Boolean = false
@@ -63,7 +68,11 @@ class TransferForegroundService : Service() {
             cancelHandlerRef.set(callback)
         }
 
-        fun startOrUpdate(context: Context, state: ActiveTransferState) {
+        fun startOrUpdate(
+            context: Context,
+            state: ActiveTransferState,
+            isGujarati: Boolean = false
+        ) {
             shouldRun.set(true)
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, TransferForegroundService::class.java).apply {
@@ -74,6 +83,9 @@ class TransferForegroundService : Service() {
                 putExtra(EXTRA_TRANSFERRED_BYTES, state.transferredBytes)
                 putExtra(EXTRA_TOTAL_BYTES, state.totalBytes)
                 putExtra(EXTRA_SPEED_BPS, state.speedBytesPerSec)
+                putExtra(EXTRA_CURRENT_FILE_INDEX, state.currentFileIndex)
+                putExtra(EXTRA_TOTAL_FILES, state.totalFiles)
+                putExtra(EXTRA_IS_GUJARATI, isGujarati)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isServiceRunning) {
@@ -102,6 +114,140 @@ class TransferForegroundService : Service() {
                 }
             }
         }
+
+        fun showCompletedNotification(
+            context: Context,
+            summary: TransferCompleteSummary,
+            isGujarati: Boolean
+        ) {
+            val doneCount = summary.succeededCount
+            if (doneCount <= 0) return
+            val appCtx = context.applicationContext
+            if (!AndroidPermissionHelper.hasNotificationPermission(appCtx)) return
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            ensureCompletionChannel(nm)
+
+            val isSent = summary.direction == TransferDirection.SENT
+            val title = when {
+                isGujarati && isSent && doneCount == 1 -> "ફાઇલ મોકલાઈ ગઈ"
+                isGujarati && isSent -> "$doneCount ફાઇલો મોકલાઈ ગઈ"
+                isGujarati && doneCount == 1 -> "ફાઇલ મળી ગઈ"
+                isGujarati -> "$doneCount ફાઇલો મળી ગઈ"
+                isSent && doneCount == 1 -> "File sent"
+                isSent -> "$doneCount files sent"
+                doneCount == 1 -> "File received"
+                else -> "$doneCount files received"
+            }
+
+            val firstFile = summary.files.firstOrNull()?.fileName.orEmpty()
+            val sizeText = FormatUtils.formatFileSize(summary.totalBytes)
+            val body = if (doneCount == 1 && firstFile.isNotBlank()) {
+                "$firstFile • ${summary.peerName} • $sizeText"
+            } else {
+                "${summary.peerName} • $sizeText"
+            }
+
+            val openHistoryIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_HISTORY, true)
+            }
+            val notifId = COMPLETE_NOTIFICATION_ID_BASE + (completionNotificationSeq.getAndIncrement() % 5)
+            val contentIntent = PendingIntent.getActivity(
+                appCtx,
+                notifId,
+                openHistoryIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val notification = NotificationCompat.Builder(appCtx, COMPLETE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_fast_share)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setContentIntent(contentIntent)
+                .build()
+
+            try {
+                nm.notify(notifId, notification)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Notification permission missing for completion alert")
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to show completion notification: ${e.javaClass.simpleName}")
+            }
+        }
+
+        fun showTextNotification(
+            context: Context,
+            senderName: String,
+            textPreview: String,
+            isGujarati: Boolean
+        ) {
+            val cleanText = textPreview.trim()
+            if (cleanText.isEmpty()) return
+            val appCtx = context.applicationContext
+            if (!AndroidPermissionHelper.hasNotificationPermission(appCtx)) return
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            ensureCompletionChannel(nm)
+
+            val title = if (isGujarati) {
+                "$senderName તરફથી ટેક્સ્ટ મળ્યો"
+            } else {
+                "Text from $senderName"
+            }
+            val openAppIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val notifId = COMPLETE_NOTIFICATION_ID_BASE + (completionNotificationSeq.getAndIncrement() % 5)
+            val contentIntent = PendingIntent.getActivity(
+                appCtx,
+                notifId,
+                openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(appCtx, COMPLETE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_fast_share)
+                .setContentTitle(title)
+                .setContentText(cleanText.take(160))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(cleanText.take(600)))
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setContentIntent(contentIntent)
+                .build()
+
+            try {
+                nm.notify(notifId, notification)
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun ensureProgressChannel(nm: NotificationManager?) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "File Transfers",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Shows progress for active Fast Share file transfers"
+                    setShowBadge(false)
+                }
+                nm?.createNotificationChannel(channel)
+            }
+        }
+
+        private fun ensureCompletionChannel(nm: NotificationManager?) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    COMPLETE_CHANNEL_ID,
+                    "Completed Transfers",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Notifies when files finish sending or receiving"
+                }
+                nm?.createNotificationChannel(channel)
+            }
+        }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -110,7 +256,8 @@ class TransferForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        ensureNotificationChannel()
+        ensureProgressChannel(notificationManager)
+        ensureCompletionChannel(notificationManager)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -134,6 +281,9 @@ class TransferForegroundService : Service() {
                 val transferred = intent.getLongExtra(EXTRA_TRANSFERRED_BYTES, 0L).coerceAtLeast(0L)
                 val total = intent.getLongExtra(EXTRA_TOTAL_BYTES, 0L).coerceAtLeast(0L)
                 val speed = intent.getLongExtra(EXTRA_SPEED_BPS, 0L).coerceAtLeast(0L)
+                val currentFileIndex = intent.getIntExtra(EXTRA_CURRENT_FILE_INDEX, 1).coerceAtLeast(1)
+                val totalFiles = intent.getIntExtra(EXTRA_TOTAL_FILES, 1).coerceAtLeast(1)
+                val isGujarati = intent.getBooleanExtra(EXTRA_IS_GUJARATI, false)
 
                 val notification = buildNotification(
                     fileName = fileName,
@@ -141,7 +291,10 @@ class TransferForegroundService : Service() {
                     isSending = directionName == TransferDirection.SENT.name,
                     transferredBytes = transferred,
                     totalBytes = total,
-                    speedBytesPerSec = speed
+                    speedBytesPerSec = speed,
+                    currentFileIndex = currentFileIndex,
+                    totalFiles = totalFiles,
+                    isGujarati = isGujarati
                 )
 
                 try {
@@ -206,27 +359,16 @@ class TransferForegroundService : Service() {
         stopSelf()
     }
 
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "File Transfers",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Shows progress for active Fast Share file transfers"
-                setShowBadge(false)
-            }
-            notificationManager?.createNotificationChannel(channel)
-        }
-    }
-
     private fun buildNotification(
         fileName: String,
         peerName: String,
         isSending: Boolean,
         transferredBytes: Long,
         totalBytes: Long,
-        speedBytesPerSec: Long
+        speedBytesPerSec: Long,
+        currentFileIndex: Int,
+        totalFiles: Int,
+        isGujarati: Boolean
     ): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -254,7 +396,15 @@ class TransferForegroundService : Service() {
         } else {
             0
         }
-        val titlePrefix = if (isSending) "Sending" else "Receiving"
+        val countTag = if (totalFiles > 1) " ($currentFileIndex/$totalFiles)" else ""
+        val titlePrefix = when {
+            isGujarati && isSending -> "મોકલી રહ્યું છે$countTag:"
+            isGujarati -> "મેળવી રહ્યું છે$countTag:"
+            isSending -> "Sending$countTag"
+            else -> "Receiving$countTag"
+        }
+        val etaSuffix = if (isGujarati) "બાકી" else "left"
+        val cancelLabel = if (isGujarati) "રદ કરો" else "Cancel"
         val details = buildString {
             append(peerName)
             if (totalBytes > 0L) {
@@ -269,7 +419,7 @@ class TransferForegroundService : Service() {
                 if (totalBytes > 0L && remainingBytes > 0L) {
                     val etaSec = ((remainingBytes + speedBytesPerSec - 1L) / speedBytesPerSec).coerceAtLeast(1L)
                     append(" • ")
-                    append(FormatUtils.formatEta(etaSec, "left"))
+                    append(FormatUtils.formatEta(etaSec, etaSuffix))
                 }
             }
         }
@@ -284,7 +434,7 @@ class TransferForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setProgress(100, percent, totalBytes <= 0L)
             .setContentIntent(contentPendingIntent)
-            .addAction(0, "Cancel", cancelPendingIntent)
+            .addAction(0, cancelLabel, cancelPendingIntent)
             .build()
     }
 
@@ -309,3 +459,4 @@ class TransferForegroundService : Service() {
         }
     }
 }
+

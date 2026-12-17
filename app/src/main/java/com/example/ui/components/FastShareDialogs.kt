@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.util.Patterns
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -27,7 +28,9 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -37,10 +40,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -50,10 +55,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
+import com.example.data.local.FileManagerHelper
+import com.example.data.local.SavedPeerEntity
+import com.example.data.local.TransferHistoryEntity
 import com.example.model.AppLanguage
 import com.example.model.FastShareStrings
 import com.example.model.FormatUtils
 import com.example.model.NearbyDevice
+import com.example.model.ReceivedTextMessage
 import com.example.model.ThemeMode
 import com.example.model.TransferCompleteSummary
 import com.example.model.TransferDirection
@@ -62,8 +71,14 @@ import com.example.model.UserSettings
 import com.example.model.stringsFor
 import com.example.network.LocalShareServer
 import com.example.network.NetworkConnectivityStatus
+import com.example.network.NetworkUtils
+import com.example.reliability.DiagnosticEvent
+import com.example.reliability.DiagnosticSeverity
 import com.example.ui.theme.LocalFastShareColors
 import com.example.ui.theme.MonoFontFamily
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -72,12 +87,23 @@ fun SettingsModalDialog(
     onPickSaveFolder: () -> Unit,
     onResetSaveFolder: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (UserSettings) -> Unit
+    onSave: (UserSettings) -> Unit,
+    savedPeers: List<SavedPeerEntity> = emptyList(),
+    onRemoveSavedPeer: (String) -> Unit = {},
+    diagnosticEvents: List<DiagnosticEvent> = emptyList(),
+    onClearDiagnostics: () -> Unit = {}
 ) {
     var draftName by remember(currentSettings.deviceName) { mutableStateOf(currentSettings.deviceName) }
     var draftLanguage by remember(currentSettings.language) { mutableStateOf(currentSettings.language) }
     var draftAutoAccept by remember(currentSettings.autoAccept) { mutableStateOf(currentSettings.autoAccept) }
+    var draftFeedbackAlerts by remember(currentSettings.feedbackAlertsEnabled) {
+        mutableStateOf(currentSettings.feedbackAlertsEnabled)
+    }
+    var draftTrustedDevices by remember(currentSettings.trustedDevices) {
+        mutableStateOf(currentSettings.trustedDevices)
+    }
     var draftThemeMode by remember(currentSettings.themeMode) { mutableStateOf(currentSettings.themeMode) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
 
     val dialogStrings = stringsFor(draftLanguage)
     val fastShareColors = LocalFastShareColors.current
@@ -320,7 +346,7 @@ fun SettingsModalDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         SettingsSwitchRow(
                             title = dialogStrings.autoAcceptTitle,
@@ -329,6 +355,214 @@ fun SettingsModalDialog(
                             onCheckedChange = { draftAutoAccept = it },
                             testTag = "settings_auto_accept_switch"
                         )
+                        SettingsSwitchRow(
+                            title = dialogStrings.feedbackAlertsTitle,
+                            subtitle = dialogStrings.feedbackAlertsSubtitle,
+                            checked = draftFeedbackAlerts,
+                            onCheckedChange = { draftFeedbackAlerts = it },
+                            testTag = "settings_feedback_alerts_switch"
+                        )
+                    }
+                }
+
+                // Trusted Devices Management card
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = fastShareColors.card,
+                    border = BorderStroke(1.dp, fastShareColors.innerOutline)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = dialogStrings.trustedDevicesLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (draftTrustedDevices.isEmpty()) {
+                            Text(
+                                text = dialogStrings.trustedDevicesEmpty,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                draftTrustedDevices.sorted().forEach { name ->
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = fastShareColors.pill,
+                                        border = BorderStroke(1.dp, fastShareColors.innerOutline)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = FastShareIcons.Star,
+                                                contentDescription = null,
+                                                tint = fastShareColors.onPill,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = name,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = fastShareColors.onPill,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            IconButton(
+                                                onClick = { draftTrustedDevices = draftTrustedDevices - name },
+                                                modifier = Modifier.testTag("remove_trusted_${name}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = FastShareIcons.Close,
+                                                    contentDescription = dialogStrings.untrustDeviceAction,
+                                                    tint = fastShareColors.onPill,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Saved Devices history card (Module B3)
+                if (savedPeers.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = fastShareColors.card,
+                        border = BorderStroke(1.dp, fastShareColors.innerOutline)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = dialogStrings.savedDevicesLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            savedPeers.take(6).forEach { peer ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = peer.deviceName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val modelSuffix = if (peer.deviceModel.isNotBlank()) " • ${peer.deviceModel}" else ""
+                                        Text(
+                                            text = "${peer.ipAddress}$modelSuffix",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onRemoveSavedPeer(peer.ipAddress) },
+                                        modifier = Modifier.testTag("remove_saved_peer_${peer.ipAddress}")
+                                    ) {
+                                        Icon(
+                                            imageVector = FastShareIcons.Close,
+                                            contentDescription = dialogStrings.removeSavedDeviceAction,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Collapsible Diagnostics Log card (Module G5 — secret-redacted)
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = fastShareColors.card,
+                    border = BorderStroke(1.dp, fastShareColors.innerOutline)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${dialogStrings.diagnosticsLabel} (${diagnosticEvents.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (showDiagnostics && diagnosticEvents.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = onClearDiagnostics,
+                                        modifier = Modifier.testTag("clear_diagnostics_button")
+                                    ) {
+                                        Text(dialogStrings.clearDiagnosticsAction)
+                                    }
+                                }
+                                TextButton(
+                                    onClick = { showDiagnostics = !showDiagnostics },
+                                    modifier = Modifier.testTag("settings_diagnostics_toggle")
+                                ) {
+                                    Text(if (showDiagnostics) dialogStrings.hideWebPinAction else dialogStrings.openLinkChip)
+                                }
+                            }
+                        }
+                        if (showDiagnostics) {
+                            if (diagnosticEvents.isEmpty()) {
+                                Text(
+                                    text = dialogStrings.diagnosticsEmpty,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 180.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    diagnosticEvents.take(25).forEach { ev ->
+                                        val sevColor = when (ev.severity) {
+                                            DiagnosticSeverity.ERROR -> MaterialTheme.colorScheme.error
+                                            DiagnosticSeverity.WARN -> MaterialTheme.colorScheme.tertiary
+                                            DiagnosticSeverity.INFO -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                        Text(
+                                            text = "[${ev.category.name}] ${ev.code}: ${ev.message}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                            color = sevColor
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -352,7 +586,9 @@ fun SettingsModalDialog(
                                     deviceName = draftName.trim(),
                                     language = draftLanguage,
                                     autoAccept = draftAutoAccept,
-                                    themeMode = draftThemeMode
+                                    themeMode = draftThemeMode,
+                                    trustedDevices = draftTrustedDevices,
+                                    feedbackAlertsEnabled = draftFeedbackAlerts
                                 )
                             )
                         },
@@ -784,7 +1020,8 @@ fun TransferCompleteDialog(
     summary: TransferCompleteSummary,
     strings: FastShareStrings,
     onViewHistory: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onRetryFailed: (() -> Unit)? = null
 ) {
     val fastShareColors = LocalFastShareColors.current
     val doneCount = summary.succeededCount
@@ -798,6 +1035,10 @@ fun TransferCompleteDialog(
             append(" • ${FormatUtils.formatSpeed(summary.averageSpeedBytesPerSec)}")
         }
     }
+    val canRetryFailed = onRetryFailed != null &&
+        summary.direction == TransferDirection.SENT &&
+        summary.failedCount > 0 &&
+        summary.files.any { it.status != TransferStatus.DONE && !it.sourceUri.isNullOrBlank() }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -950,6 +1191,7 @@ fun TransferCompleteDialog(
                                     Text(
                                         text = when (item.status) {
                                             TransferStatus.DONE -> strings.statusDone
+                                            TransferStatus.PAUSED -> strings.statusPaused
                                             TransferStatus.CANCELLED -> strings.statusCancelled
                                             TransferStatus.FAILED -> strings.statusFailed
                                         },
@@ -960,6 +1202,25 @@ fun TransferCompleteDialog(
                                 }
                             }
                         }
+                    }
+                }
+
+                if (canRetryFailed) {
+                    OutlinedButton(
+                        onClick = onRetryFailed,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("transfer_complete_retry_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(strings.retryFailedAction)
                     }
                 }
 
@@ -1013,4 +1274,659 @@ fun TransferCompleteDialog(
             }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TextShareDialog(
+    strings: FastShareStrings,
+    nearbyDevices: List<NearbyDevice>,
+    clipboardText: String?,
+    onDismiss: () -> Unit,
+    onOpenManualConnect: () -> Unit,
+    onSendText: (String, NearbyDevice) -> Unit
+) {
+    val fastShareColors = LocalFastShareColors.current
+    var text by remember { mutableStateOf("") }
+    var selectedDeviceId by remember(nearbyDevices) {
+        mutableStateOf(nearbyDevices.firstOrNull()?.id)
+    }
+    val selectedDevice = nearbyDevices.firstOrNull { it.id == selectedDeviceId } ?: nearbyDevices.firstOrNull()
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 500.dp)
+                .padding(horizontal = 18.dp)
+                .testTag("text_share_dialog"),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
+            shadowElevation = 18.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(fastShareColors.pill),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.Chat,
+                            contentDescription = null,
+                            tint = fastShareColors.onPill,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Text(
+                        text = strings.shareTextDialogTitle,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it.take(32_000) },
+                    placeholder = { Text(strings.textMessagePlaceholder) },
+                    minLines = 3,
+                    maxLines = 6,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("text_share_input")
+                )
+
+                if (!clipboardText.isNullOrBlank()) {
+                    FilledTonalButton(
+                        onClick = { text = clipboardText.take(32_000) },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = fastShareColors.cardHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        modifier = Modifier.testTag("text_share_paste_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.ContentPaste,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(strings.pasteAction)
+                    }
+                }
+
+                if (nearbyDevices.isNotEmpty()) {
+                    Text(
+                        text = strings.sendToDeviceLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val chipColors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = fastShareColors.pill,
+                            selectedLabelColor = fastShareColors.onPill,
+                            containerColor = fastShareColors.cardHigh,
+                            labelColor = MaterialTheme.colorScheme.onSurface
+                        )
+                        nearbyDevices.forEach { device ->
+                            FilterChip(
+                                selected = selectedDevice?.id == device.id,
+                                onClick = { selectedDeviceId = device.id },
+                                label = { Text(device.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                shape = CircleShape,
+                                colors = chipColors,
+                                modifier = Modifier.testTag("text_target_${device.ipAddress}")
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = fastShareColors.cardHigh,
+                        border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = strings.selectDeviceFirstNotice,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            TextButton(
+                                onClick = {
+                                    onDismiss()
+                                    onOpenManualConnect()
+                                }
+                            ) {
+                                Text(strings.ipShortAction)
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("text_share_cancel_button")
+                    ) {
+                        Text(strings.cancelAction)
+                    }
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Button(
+                        onClick = {
+                            val target = selectedDevice ?: return@Button
+                            onSendText(text, target)
+                        },
+                        enabled = text.isNotBlank() && selectedDevice != null,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.testTag("text_share_send_button")
+                    ) {
+                        Text(strings.sendAction)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ReceivedTextDialog(
+    message: ReceivedTextMessage,
+    strings: FastShareStrings,
+    onCopyText: (String) -> Unit,
+    onOpenUrl: ((String) -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    val fastShareColors = LocalFastShareColors.current
+    val firstUrl = remember(message.text) {
+        val trimmed = message.text.trim()
+        val matcher = Patterns.WEB_URL.matcher(trimmed)
+        if (matcher.find()) {
+            val found = matcher.group().orEmpty()
+            if (found.startsWith("http://", ignoreCase = true) ||
+                found.startsWith("https://", ignoreCase = true)
+            ) {
+                found
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 500.dp)
+                .padding(horizontal = 18.dp)
+                .testTag("received_text_dialog"),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
+            shadowElevation = 18.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(fastShareColors.pill),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.Chat,
+                            contentDescription = null,
+                            tint = fastShareColors.onPill,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.receivedTextTitle,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = message.senderName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = fastShareColors.cardHigh,
+                    border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                ) {
+                    Text(
+                        text = message.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(14.dp)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (firstUrl != null && onOpenUrl != null) {
+                        FilledTonalButton(
+                            onClick = { onOpenUrl(firstUrl) },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = fastShareColors.pill,
+                                contentColor = fastShareColors.onPill
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("received_text_open_url_button")
+                        ) {
+                            Icon(
+                                imageVector = FastShareIcons.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(strings.openUrlAction, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            onCopyText(message.text)
+                            onDismiss()
+                        },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("received_text_copy_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(strings.copyTextAction, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("received_text_close_button")
+                    ) {
+                        Text(strings.doneAction)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FileDetailsDialog(
+    entry: TransferHistoryEntity,
+    strings: FastShareStrings,
+    isGujarati: Boolean,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+    onRequestRename: () -> Unit,
+    onRequestDeleteFile: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val fastShareColors = LocalFastShareColors.current
+    val fileExists = remember(entry.localFilePath) {
+        FileManagerHelper.doesEntryFileExist(context, entry.localFilePath)
+    }
+    val formattedDate = remember(entry.timestamp) {
+        SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(entry.timestamp))
+    }
+    val resolvedMime = remember(entry.fileName, entry.mimeType) {
+        NetworkUtils.resolveMimeTypeForFileName(entry.fileName, entry.mimeType)
+    }
+    val locationText = remember(entry.localFilePath, isGujarati) {
+        FileManagerHelper.buildDisplayLocation(entry.localFilePath, isGujarati)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 500.dp)
+                .padding(horizontal = 18.dp)
+                .testTag("file_details_dialog"),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
+            shadowElevation = 18.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val localPath = entry.localFilePath
+                    val isVisual = !localPath.isNullOrBlank() &&
+                        (resolvedMime.startsWith("image/") || resolvedMime.startsWith("video/"))
+                    if (isVisual && fileExists && localPath != null) {
+                        LocalPathThumbnail(
+                            pathOrUri = localPath,
+                            isVideo = resolvedMime.startsWith("video/"),
+                            contentDescription = entry.fileName,
+                            fallbackIcon = FastShareIcons.Description,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(fastShareColors.pill),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = FastShareIcons.Description,
+                                contentDescription = stringResource(R.string.cd_file_details),
+                                tint = fastShareColors.onPill,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.fileDetailsTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = entry.fileName,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = fastShareColors.cardHigh,
+                    border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FileDetailLine(strings.fileSizeLabel, FormatUtils.formatFileSize(entry.sizeBytes))
+                        FileDetailLine(strings.fileTypeLabel, resolvedMime)
+                        FileDetailLine(strings.fileDateLabel, formattedDate)
+                        FileDetailLine(strings.fileLocationLabel, locationText)
+                    }
+                }
+
+                if (!fileExists) {
+                    Text(
+                        text = strings.fileMissingNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("file_details_missing_notice")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onOpen,
+                        enabled = fileExists,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("file_detail_open_button")
+                    ) {
+                        Text(strings.openFileAction, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    FilledTonalButton(
+                        onClick = onShare,
+                        enabled = fileExists,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("file_detail_share_button")
+                    ) {
+                        Text(strings.shareFileAction, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onRequestRename,
+                        enabled = fileExists,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("file_detail_rename_button")
+                    ) {
+                        Text(strings.renameFileAction, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onRequestDeleteFile,
+                        enabled = fileExists,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("file_detail_delete_button")
+                    ) {
+                        Text(
+                            text = strings.deleteFileAction,
+                            color = if (fileExists) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(strings.doneAction)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileDetailLine(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(end = 12.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+fun RenameFileDialog(
+    entry: TransferHistoryEntity,
+    strings: FastShareStrings,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var draftName by remember(entry.id, entry.fileName) { mutableStateOf(entry.fileName) }
+    val fastShareColors = LocalFastShareColors.current
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline)
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = strings.renameFileAction,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                OutlinedTextField(
+                    value = draftName,
+                    onValueChange = { draftName = it.take(160) },
+                    label = { Text(strings.renameFilePrompt) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rename_file_input")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(strings.cancelAction)
+                    }
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Button(
+                        onClick = { onConfirm(draftName) },
+                        enabled = draftName.trim().isNotBlank(),
+                        shape = CircleShape,
+                        modifier = Modifier.testTag("rename_file_confirm_button")
+                    ) {
+                        Text(strings.saveAction)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun DeleteFileConfirmDialog(
+    entry: TransferHistoryEntity,
+    strings: FastShareStrings,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(strings.deleteFileConfirmTitle) },
+        text = { Text("${entry.fileName}\n\n${strings.deleteFileConfirmMessage}") },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                modifier = Modifier.testTag("delete_file_confirm_button")
+            ) {
+                Text(strings.deleteFileAction)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(strings.cancelAction)
+            }
+        }
+    )
 }

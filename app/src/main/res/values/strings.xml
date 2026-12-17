@@ -13,4 +13,10 @@
     <string name="cd_nav_history">History tab</string>
     <string name="cd_choose_save_folder">Choose save folder</string>
     <string name="cd_toggle_pin_visibility">Toggle Web PIN visibility</string>
+    <string name="cd_search_history">Search transfer history</string>
+    <string name="cd_clear_search">Clear search</string>
+    <string name="cd_retry_transfer">Retry transfer</string>
+    <string name="cd_pause_transfer">Pause transfer</string>
+    <string name="cd_resume_transfer">Resume transfer</string>
+    <string name="cd_file_details">File details and actions</string>
 </resources>

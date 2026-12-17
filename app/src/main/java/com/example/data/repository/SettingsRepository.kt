@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppLanguage
 import com.example.model.ThemeMode
@@ -34,6 +35,8 @@ class SettingsRepository(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val SAVE_FOLDER_URI = stringPreferencesKey("save_folder_uri")
         val SAVE_FOLDER_DISPLAY_PATH = stringPreferencesKey("save_folder_display_path")
+        val TRUSTED_DEVICES = stringSetPreferencesKey("trusted_devices")
+        val FEEDBACK_ALERTS = booleanPreferencesKey("feedback_alerts")
     }
 
     fun getDefaultDeviceName(): String = defaultDeviceName
@@ -47,32 +50,40 @@ class SettingsRepository(private val context: Context) {
             }
         }
         .map { prefs ->
-        val langCode = prefs[Keys.LANGUAGE] ?: AppLanguage.GUJARATI.code
-        val language = if (langCode == AppLanguage.ENGLISH.code) {
-            AppLanguage.ENGLISH
-        } else {
-            AppLanguage.GUJARATI
+            val langCode = prefs[Keys.LANGUAGE] ?: AppLanguage.GUJARATI.code
+            val language = if (langCode == AppLanguage.ENGLISH.code) {
+                AppLanguage.ENGLISH
+            } else {
+                AppLanguage.GUJARATI
+            }
+            val themeCode = prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.code
+            val themeMode = when (themeCode) {
+                ThemeMode.DARK.code -> ThemeMode.DARK
+                ThemeMode.LIGHT.code -> ThemeMode.LIGHT
+                else -> ThemeMode.SYSTEM
+            }
+            val trusted = prefs[Keys.TRUSTED_DEVICES]
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                ?.toSet()
+                ?: emptySet()
+            UserSettings(
+                deviceName = prefs[Keys.DEVICE_NAME]?.takeIf { it.isNotBlank() } ?: defaultDeviceName,
+                language = language,
+                autoOptimization = prefs[Keys.AUTO_OPTIMIZATION] ?: true,
+                turboMode = prefs[Keys.TURBO_MODE] ?: true,
+                autoAccept = prefs[Keys.AUTO_ACCEPT] ?: false,
+                themeMode = themeMode,
+                saveFolderUri = prefs[Keys.SAVE_FOLDER_URI],
+                saveFolderDisplayPath = prefs[Keys.SAVE_FOLDER_DISPLAY_PATH],
+                trustedDevices = trusted,
+                feedbackAlertsEnabled = prefs[Keys.FEEDBACK_ALERTS] ?: true
+            )
         }
-        val themeCode = prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.code
-        val themeMode = when (themeCode) {
-            ThemeMode.DARK.code -> ThemeMode.DARK
-            ThemeMode.LIGHT.code -> ThemeMode.LIGHT
-            else -> ThemeMode.SYSTEM
-        }
-        UserSettings(
-            deviceName = prefs[Keys.DEVICE_NAME]?.takeIf { it.isNotBlank() } ?: defaultDeviceName,
-            language = language,
-            autoOptimization = prefs[Keys.AUTO_OPTIMIZATION] ?: true,
-            turboMode = prefs[Keys.TURBO_MODE] ?: true,
-            autoAccept = prefs[Keys.AUTO_ACCEPT] ?: false,
-            themeMode = themeMode,
-            saveFolderUri = prefs[Keys.SAVE_FOLDER_URI],
-            saveFolderDisplayPath = prefs[Keys.SAVE_FOLDER_DISPLAY_PATH]
-        )
-    }
 
     suspend fun updateSettings(settings: UserSettings) {
         val cleanName = settings.deviceName.trim().take(32).ifBlank { defaultDeviceName }
+        val cleanTrusted = settings.trustedDevices.map { it.trim().take(64) }.filter { it.isNotBlank() }.toSet()
         context.fastShareDataStore.edit { prefs ->
             prefs[Keys.DEVICE_NAME] = cleanName
             prefs[Keys.LANGUAGE] = settings.language.code
@@ -80,6 +91,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.TURBO_MODE] = settings.turboMode
             prefs[Keys.AUTO_ACCEPT] = settings.autoAccept
             prefs[Keys.THEME_MODE] = settings.themeMode.code
+            prefs[Keys.TRUSTED_DEVICES] = cleanTrusted
+            prefs[Keys.FEEDBACK_ALERTS] = settings.feedbackAlertsEnabled
             if (settings.saveFolderUri.isNullOrBlank()) {
                 prefs.remove(Keys.SAVE_FOLDER_URI)
                 prefs.remove(Keys.SAVE_FOLDER_DISPLAY_PATH)
@@ -100,6 +113,21 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.SAVE_FOLDER_URI] = uri
                 prefs[Keys.SAVE_FOLDER_DISPLAY_PATH] = displayPath ?: uri
             }
+        }
+    }
+
+    suspend fun setTrustedDevice(deviceName: String, trusted: Boolean) {
+        val normalized = deviceName.trim().take(64)
+        if (normalized.isBlank()) return
+        context.fastShareDataStore.edit { prefs ->
+            val current = prefs[Keys.TRUSTED_DEVICES]?.toMutableSet() ?: mutableSetOf()
+            if (trusted) {
+                current.removeAll { it.equals(normalized, ignoreCase = true) }
+                current.add(normalized)
+            } else {
+                current.removeAll { it.equals(normalized, ignoreCase = true) }
+            }
+            prefs[Keys.TRUSTED_DEVICES] = current
         }
     }
 

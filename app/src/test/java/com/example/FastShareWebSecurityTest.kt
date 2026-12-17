@@ -359,5 +359,52 @@ class FastShareWebSecurityTest {
             assertTrue("Expected 431 status, got: $statusLine", statusLine.contains("431"))
         }
     }
+
+    @Test
+    fun `web portal supports folder upload, upload cancellation, and enforces bounded concurrent clients with 503`() {
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "2468" },
+            getDeviceName = { "BoundedWeb" },
+            isAutoAccept = { true },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            onTransferCompleted = {}
+        )
+        server = srv
+        val (_, httpPort) = srv.start()
+
+        val conn = (URL("http://127.0.0.1:$httpPort/").openConnection() as HttpURLConnection)
+        assertEquals(200, conn.responseCode)
+        val html = conn.inputStream.bufferedReader().readText()
+        assertTrue("Portal HTML must support folder selection", html.contains("webkitdirectory"))
+        assertTrue("Portal HTML must support drag-and-drop directory traversal", html.contains("webkitGetAsEntry"))
+        assertTrue("Portal HTML must expose upload cancellation button", html.contains("cancelUploadBtn"))
+        assertTrue("Portal HTML must support aborting active XHR upload", html.contains("activeUploadXhr.abort()"))
+        conn.disconnect()
+
+        // Hold 16 idle HTTP sockets open simultaneously to saturate MAX_CONCURRENT_HTTP_CLIENTS
+        val heldSockets = mutableListOf<java.net.Socket>()
+        try {
+            repeat(LocalShareServer.MAX_CONCURRENT_HTTP_CLIENTS) {
+                heldSockets.add(java.net.Socket("127.0.0.1", httpPort).apply { soTimeout = 2_000 })
+            }
+            Thread.sleep(250L)
+
+            val overflow = java.net.Socket("127.0.0.1", httpPort).apply { soTimeout = 2_000 }
+            overflow.use { sock ->
+                val out = sock.getOutputStream()
+                out.write("GET /info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+                val statusLine = sock.getInputStream().bufferedReader().readLine()
+                assertNotNull("Expected 503 status line when HTTP client slots are full", statusLine)
+                assertTrue("Expected 503 Service Unavailable, got: $statusLine", statusLine.contains("503"))
+            }
+        } finally {
+            heldSockets.forEach { runCatching { it.close() } }
+        }
+    }
 }
 

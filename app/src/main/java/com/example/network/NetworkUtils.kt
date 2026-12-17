@@ -491,6 +491,88 @@ object NetworkUtils {
         }
     }
 
+    /**
+     * Traverses a SAF directory tree URI iteratively (cycle-safe and bounded) and returns
+     * all regular non-hidden files inside it as [SelectedFileItem]s.
+     */
+    fun resolveFolderFiles(
+        context: Context,
+        treeUri: Uri,
+        maxFiles: Int = 500
+    ): List<SelectedFileItem> {
+        return try {
+            val resolver = context.contentResolver
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val queue = ArrayDeque<String>()
+            val visitedDirs = HashSet<String>()
+            val results = mutableListOf<SelectedFileItem>()
+            queue.addLast(rootDocId)
+
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+
+            while (queue.isNotEmpty() && results.size < maxFiles) {
+                val currentDirId = queue.removeFirst()
+                if (!visitedDirs.add(currentDirId)) continue
+
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentDirId)
+                try {
+                    resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                        val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                        val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                        val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+
+                        while (cursor.moveToNext() && results.size < maxFiles) {
+                            val childId = if (idIdx >= 0) cursor.getString(idIdx) else continue
+                            if (childId.isNullOrBlank()) continue
+                            val rawName = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
+                            val rawMime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else ""
+
+                            if (rawMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                if (!rawName.startsWith(".")) {
+                                    queue.addLast(childId)
+                                }
+                                continue
+                            }
+
+                            if (rawName.startsWith(".")) continue
+                            val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            val sizeFromCursor = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                            } else {
+                                -1L
+                            }
+                            if (rawName.isNotBlank() && sizeFromCursor > 0L) {
+                                val safeName = sanitizeFileName(rawName)
+                                val safeMime = resolveMimeTypeForFileName(safeName, rawMime)
+                                results.add(
+                                    SelectedFileItem(
+                                        uri = fileUri,
+                                        displayName = safeName,
+                                        sizeBytes = sizeFromCursor,
+                                        mimeType = safeMime
+                                    )
+                                )
+                            } else {
+                                resolveSelectedFile(context, fileUri)?.let { results.add(it) }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Skip unreadable subfolder cleanly
+                }
+            }
+            results
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     fun isValidIpv4(ip: String): Boolean {
         val parts = ip.trim().split(".")
         if (parts.size != 4) return false

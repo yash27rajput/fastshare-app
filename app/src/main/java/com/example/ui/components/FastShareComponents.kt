@@ -1,8 +1,12 @@
 package com.example.ui.components
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.util.LruCache
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -227,7 +231,8 @@ fun ActiveTransferBanner(
     transfer: ActiveTransferState,
     strings: FastShareStrings,
     onCancel: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onPause: (() -> Unit)? = null
 ) {
     val fastShareColors = LocalFastShareColors.current
     val title = if (transfer.direction == TransferDirection.SENT) {
@@ -307,6 +312,18 @@ fun ActiveTransferBanner(
                     color = fastShareColors.onPill,
                     modifier = Modifier.padding(horizontal = 6.dp)
                 )
+                if (transfer.canPause && onPause != null) {
+                    IconButton(
+                        onClick = onPause,
+                        modifier = Modifier.testTag("pause_transfer_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.Pause,
+                            contentDescription = stringResource(R.string.cd_pause_transfer),
+                            tint = fastShareColors.onPill
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onCancel,
                     modifier = Modifier.testTag("cancel_transfer_button")
@@ -649,44 +666,163 @@ fun FastShareNavigationRail(
     }
 }
 
+private object ThumbnailCache {
+    // Cap thumbnail cache at 4 MB using RGB_565 bitmaps so scrolling stays completely lag-free
+    private const val MAX_BYTES = 4 * 1024 * 1024
+    private val cache = object : LruCache<String, Bitmap>(MAX_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+
+    fun put(key: String, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            cache.put(key, bitmap)
+        }
+    }
+
+    fun loadUriThumbnail(context: Context, uri: Uri, isVideo: Boolean): Bitmap? {
+        val cacheKey = "${if (isVideo) "vid" else "img"}:$uri"
+        get(cacheKey)?.let { if (!it.isRecycled) return it }
+        val decoded = if (isVideo) {
+            decodeVideoFrameFromUri(context, uri)
+        } else {
+            decodeSampledImageFromUri(context, uri)
+        }
+        if (decoded != null) put(cacheKey, decoded)
+        return decoded
+    }
+
+    fun loadLocalOrUriThumbnail(
+        context: Context,
+        pathOrUri: String,
+        isVideo: Boolean
+    ): Bitmap? {
+        val cacheKey = "${if (isVideo) "vid" else "img"}:$pathOrUri"
+        get(cacheKey)?.let { if (!it.isRecycled) return it }
+        val decoded = if (pathOrUri.startsWith("content://") || pathOrUri.startsWith("file://")) {
+            val uri = Uri.parse(pathOrUri)
+            if (isVideo) decodeVideoFrameFromUri(context, uri) else decodeSampledImageFromUri(context, uri)
+        } else {
+            val file = File(pathOrUri)
+            if (!file.exists() || !file.isFile) return null
+            if (isVideo) decodeVideoFrameFromFile(file) else decodeSampledImageFromFile(file)
+        }
+        if (decoded != null) put(cacheKey, decoded)
+        return decoded
+    }
+
+    private fun decodeSampledImageFromUri(context: Context, uri: Uri): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight)
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun decodeSampledImageFromFile(file: File): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight)
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun decodeVideoFrameFromUri(context: Context, uri: Uri): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            extractSmallVideoFrame(retriever)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun decodeVideoFrameFromFile(file: File): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            extractSmallVideoFrame(retriever)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun extractSmallVideoFrame(retriever: MediaMetadataRetriever): Bitmap? {
+        val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(
+                0L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                128,
+                128
+            )
+        } else {
+            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } ?: return null
+        if (raw.width <= 160 && raw.height <= 160) return raw
+        val scale = minOf(128f / raw.width.coerceAtLeast(1), 128f / raw.height.coerceAtLeast(1))
+        val targetW = (raw.width * scale).toInt().coerceAtLeast(1)
+        val targetH = (raw.height * scale).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
+        if (scaled !== raw) raw.recycle()
+        return scaled
+    }
+
+    private fun computeSampleSize(width: Int, height: Int): Int {
+        val maxSide = maxOf(width, height)
+        var sample = 1
+        while (maxSide / (sample * 2) >= 128) {
+            sample *= 2
+        }
+        return sample
+    }
+}
+
 @Composable
 fun LocalImageThumbnail(
     uri: Uri,
     contentDescription: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isVideo: Boolean = false
 ) {
     val context = LocalContext.current
     val fastShareColors = LocalFastShareColors.current
-    var bitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    var bitmap by remember(uri, isVideo) {
+        mutableStateOf(ThumbnailCache.get("${if (isVideo) "vid" else "img"}:$uri"))
+    }
 
-    LaunchedEffect(uri) {
-        bitmap = withContext(Dispatchers.IO) {
-            try {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, bounds)
-                }
-                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-                val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-                var sample = 1
-                while (maxSide / (sample * 2) >= 128) {
-                    sample *= 2
-                }
-                val opts = BitmapFactory.Options().apply {
-                    inSampleSize = sample
-                    inPreferredConfig = Bitmap.Config.RGB_565
-                }
-                context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, opts)
-                }
-            } catch (_: Throwable) {
-                null
+    LaunchedEffect(uri, isVideo) {
+        if (bitmap == null || bitmap?.isRecycled == true) {
+            bitmap = withContext(Dispatchers.IO) {
+                ThumbnailCache.loadUriThumbnail(context, uri, isVideo = isVideo)
             }
         }
     }
 
     val loaded = bitmap
-    if (loaded != null) {
+    if (loaded != null && !loaded.isRecycled) {
         Image(
             bitmap = loaded.asImageBitmap(),
             contentDescription = contentDescription,
@@ -699,10 +835,55 @@ fun LocalImageThumbnail(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = FastShareIcons.Image,
+                imageVector = if (isVideo) FastShareIcons.VideoFile else FastShareIcons.Image,
                 contentDescription = contentDescription,
                 tint = fastShareColors.onPill,
                 modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun LocalPathThumbnail(
+    pathOrUri: String,
+    isVideo: Boolean,
+    contentDescription: String,
+    fallbackIcon: ImageVector,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val fastShareColors = LocalFastShareColors.current
+    var bitmap by remember(pathOrUri, isVideo) {
+        mutableStateOf(ThumbnailCache.get("${if (isVideo) "vid" else "img"}:$pathOrUri"))
+    }
+
+    LaunchedEffect(pathOrUri, isVideo) {
+        if (bitmap == null || bitmap?.isRecycled == true) {
+            bitmap = withContext(Dispatchers.IO) {
+                ThumbnailCache.loadLocalOrUriThumbnail(context, pathOrUri, isVideo = isVideo)
+            }
+        }
+    }
+
+    val loaded = bitmap
+    if (loaded != null && !loaded.isRecycled) {
+        Image(
+            bitmap = loaded.asImageBitmap(),
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    } else {
+        Box(
+            modifier = modifier.background(fastShareColors.card),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = fallbackIcon,
+                contentDescription = contentDescription,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
             )
         }
     }

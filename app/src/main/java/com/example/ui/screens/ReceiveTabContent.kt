@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +36,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +56,7 @@ import com.example.model.ActiveTransferState
 import com.example.model.FastShareStrings
 import com.example.model.FormatUtils
 import com.example.model.IncomingTransferRequest
+import com.example.model.NearbyDevice
 import com.example.model.UserSettings
 import com.example.network.NetworkConnectivityStatus
 import com.example.ui.components.ActiveTransferBanner
@@ -84,7 +87,9 @@ fun ReceiveTabContent(
     onCancelTransfer: () -> Unit,
     onEnableWifi: () -> Unit,
     onEnableHotspot: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    connectedDevices: List<NearbyDevice> = emptyList(),
+    onRespondIncomingWithTrust: ((String, Boolean, Boolean) -> Unit)? = null
 ) {
     val fastShareColors = LocalFastShareColors.current
     var showBrowserShare by rememberSaveable { mutableStateOf(false) }
@@ -108,8 +113,20 @@ fun ReceiveTabContent(
                     IncomingRequestCard(
                         request = req,
                         strings = strings,
-                        onAccept = { onRespondIncoming(req.requestId, true) },
-                        onDecline = { onRespondIncoming(req.requestId, false) }
+                        onAccept = { trustSender ->
+                            if (onRespondIncomingWithTrust != null) {
+                                onRespondIncomingWithTrust(req.requestId, true, trustSender)
+                            } else {
+                                onRespondIncoming(req.requestId, true)
+                            }
+                        },
+                        onDecline = {
+                            if (onRespondIncomingWithTrust != null) {
+                                onRespondIncomingWithTrust(req.requestId, false, false)
+                            } else {
+                                onRespondIncoming(req.requestId, false)
+                            }
+                        }
                     )
                 }
             }
@@ -131,6 +148,7 @@ fun ReceiveTabContent(
             deviceName = settings.deviceName,
             localIp = localIp,
             connectivityStatus = connectivityStatus,
+            connectedDevices = connectedDevices,
             strings = strings,
             isReceivingActive = isReceivingActive,
             onToggleReceiving = onToggleReceiving
@@ -278,6 +296,7 @@ private fun ReceiveHeroCard(
     deviceName: String,
     localIp: String?,
     connectivityStatus: NetworkConnectivityStatus,
+    connectedDevices: List<NearbyDevice>,
     strings: FastShareStrings,
     isReceivingActive: Boolean,
     onToggleReceiving: () -> Unit
@@ -286,6 +305,8 @@ private fun ReceiveHeroCard(
     val primaryColor = MaterialTheme.colorScheme.primary
     val statusSubtext = when {
         !isReceivingActive -> strings.statusPausedShort
+        connectedDevices.size == 1 -> "${strings.connectedToDevicePrefix} • ${connectedDevices.first().name}"
+        connectedDevices.size > 1 -> "${connectedDevices.size} ${strings.devicesConnectedSuffix}"
         localIp != null -> strings.statusReadyShort
         connectivityStatus.isHotspotActive -> strings.hotspotActiveNotice
         else -> strings.wifiNotConnectedNotice
@@ -625,10 +646,11 @@ private fun OfflineConnectivityCard(
 private fun IncomingRequestCard(
     request: IncomingTransferRequest,
     strings: FastShareStrings,
-    onAccept: () -> Unit,
+    onAccept: (Boolean) -> Unit,
     onDecline: () -> Unit
 ) {
     val fastShareColors = LocalFastShareColors.current
+    var trustSender by remember(request.requestId) { mutableStateOf(false) }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -664,6 +686,29 @@ private fun IncomingRequestCard(
                 )
             }
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .minimumInteractiveComponentSize()
+                    .clickable { trustSender = !trustSender }
+                    .padding(horizontal = 2.dp)
+                    .testTag("trust_incoming_sender_toggle"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Checkbox(
+                    checked = trustSender,
+                    onCheckedChange = null
+                )
+                Text(
+                    text = strings.alwaysTrustSenderLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = fastShareColors.onPill,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -681,7 +726,7 @@ private fun IncomingRequestCard(
                     Text(strings.declineAction)
                 }
                 Button(
-                    onClick = onAccept,
+                    onClick = { onAccept(trustSender) },
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,

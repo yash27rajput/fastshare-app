@@ -6,12 +6,16 @@ import com.example.data.local.TransferHistoryEntity
 import com.example.data.local.TransferSessionEntity
 import com.example.model.ActiveTransferState
 import com.example.model.IncomingTransferRequest
+import com.example.model.ReceivedTextMessage
 import com.example.model.SelectedFileItem
 import com.example.model.TransferDirection
 import com.example.model.TransferStatus
 import com.example.optimization.DevicePerformanceTier
 import com.example.optimization.RealTimeTransferAdapter
 import com.example.optimization.SmartPerformanceEngine
+import com.example.reliability.DiagnosticCategory
+import com.example.reliability.DiagnosticSeverity
+import com.example.reliability.FastShareDiagnostics
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +52,8 @@ data class TransferBatchCompletion(
     val entity: TransferHistoryEntity,
     val batchId: String = "",
     val batchIndex: Int = 1,
-    val batchTotal: Int = 1
+    val batchTotal: Int = 1,
+    val isTextShare: Boolean = false
 )
 
 class LocalShareServer(
@@ -62,11 +67,13 @@ class LocalShareServer(
     private val getSaveFolderUri: () -> String?,
     private val getSharedFiles: () -> List<SelectedFileItem> = { emptyList() },
     private val getMaxTransferBytes: () -> Long = { UNLIMITED_TRANSFER_BYTES },
+    private val isTrustedSender: (senderName: String, senderIp: String) -> Boolean = { _, _ -> false },
     val authManager: WebAuthManager = WebAuthManager(),
     private val onSessionUpdated: ((TransferSessionEntity) -> Unit)? = null,
     private val onSessionRemoved: ((String) -> Unit)? = null,
     private val onTransferPathUpdated: ((transferKey: String, localFilePath: String) -> Unit)? = null,
     private val onBatchTransferCompleted: ((TransferBatchCompletion) -> Unit)? = null,
+    private val onTextMessageReceived: ((ReceivedTextMessage) -> Unit)? = null,
     private val onTransferCompleted: (TransferHistoryEntity) -> Unit
 ) {
 
@@ -85,6 +92,7 @@ class LocalShareServer(
         private const val MAX_JSON_BODY_BYTES = 2048
         private const val MAX_HTTP_HEADERS = 64
         private const val MAX_REQUEST_LINE_BYTES = 4096
+        const val MAX_CONCURRENT_HTTP_CLIENTS = 16
         private const val WEB_CSP_HEADER =
             "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
     }
@@ -116,6 +124,8 @@ class LocalShareServer(
     // Serialize incoming uploads so approval/progress/cancel state stays consistent,
     // while allowing non-blocking GET /, /info, /api/files, and /download requests.
     private val incomingUploadGate = Semaphore(permits = 1)
+    // Bound simultaneous browser HTTP connections to prevent thread/socket/memory exhaustion (Module D4).
+    private val httpClientGate = Semaphore(permits = MAX_CONCURRENT_HTTP_CLIENTS)
     // Serialize background MediaStore/SAF exports without blocking incoming file transfers.
     private val exportGate = Semaphore(permits = 1)
 
@@ -273,7 +283,7 @@ class LocalShareServer(
     }
 
     private suspend fun awaitApproval(request: IncomingTransferRequest): Boolean {
-        if (isAutoAccept()) return true
+        if (isAutoAccept() || isTrustedSender(request.senderName, request.senderIp)) return true
         val deferred = CompletableDeferred<Boolean>()
         pendingApprovals[request.requestId] = deferred
         _pendingRequest.value = request
@@ -395,7 +405,17 @@ class LocalShareServer(
                 return
             }
 
-            val mimeType = meta.optString("mimeType", "application/octet-stream").take(128)
+            val isTextShare = meta.optBoolean("isTextShare", false)
+            if (isTextShare && totalBytes > 256L * 1024L) {
+                writeLine(output, "FILE_TOO_LARGE")
+                return
+            }
+
+            val mimeType = if (isTextShare) {
+                "text/plain"
+            } else {
+                meta.optString("mimeType", "application/octet-stream").take(128)
+            }
             val rawTransferId = meta.optString("transferId", "")
                 .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
                 .take(40)
@@ -693,13 +713,27 @@ class LocalShareServer(
                 )
 
                 // Record completion immediately at 100% so History updates instantly without waiting for export
+                if (isTextShare && totalBytes in 1L..(256L * 1024L)) {
+                    runCatching {
+                        finalFile.readText(StandardCharsets.UTF_8)
+                    }.getOrNull()?.takeIf { it.isNotBlank() }?.let { text ->
+                        onTextMessageReceived?.invoke(
+                            ReceivedTextMessage(
+                                senderName = senderName,
+                                senderIp = remoteIp,
+                                text = text
+                            )
+                        )
+                    }
+                }
                 onTransferCompleted(completedEntity)
                 onBatchTransferCompleted?.invoke(
                     TransferBatchCompletion(
                         entity = completedEntity,
                         batchId = batchId,
                         batchIndex = batchIndex,
-                        batchTotal = batchTotal
+                        batchTotal = batchTotal,
+                        isTextShare = isTextShare
                     )
                 )
 
@@ -839,6 +873,29 @@ class LocalShareServer(
 
     private suspend fun handleHttpClient(socket: Socket) {
         val remoteIp = socket.inetAddress?.hostAddress ?: "Browser"
+        if (!httpClientGate.tryAcquire()) {
+            try {
+                socket.soTimeout = 3_000
+                val busyOut = BufferedOutputStream(socket.getOutputStream())
+                sendHttpResponse(
+                    output = busyOut,
+                    status = "503 Service Unavailable",
+                    contentType = "application/json; charset=utf-8",
+                    body = """{"error":"Server busy. Too many concurrent browser clients."}""",
+                    extraHeaders = mapOf("Retry-After" to "5")
+                )
+            } catch (_: Exception) {
+            } finally {
+                try { socket.close() } catch (_: Exception) {}
+            }
+            FastShareDiagnostics.record(
+                DiagnosticCategory.WEB_PORTAL,
+                DiagnosticSeverity.WARN,
+                "HTTP_BUSY_503",
+                "Rejected excess concurrent HTTP client from $remoteIp"
+            )
+            return
+        }
         val adapter = performanceEngine.createTransferSessionAdapter()
         val plan = adapter.activePlan
         activeSockets.add(socket)
@@ -916,14 +973,17 @@ class LocalShareServer(
                 }
 
                 method == "GET" && path == "/info" -> {
+                    val modelLabel = "${android.os.Build.MANUFACTURER.orEmpty()} ${android.os.Build.MODEL.orEmpty()}".trim().take(48)
                     val infoJson = JSONObject().apply {
                         put("deviceName", getDeviceName())
+                        put("deviceModel", modelLabel)
                         put("tcpPort", _tcpPort.value)
                         put("httpPort", _httpPort.value)
                         put("turbo", isTurboMode())
                         put("autoOptimized", plan.autoEnabled)
                         put("tier", plan.tier.name)
                         put("sharedFileCount", getSharedFiles().size)
+                        put("maxUploadBytes", getMaxTransferBytes())
                         put("authMode", "bearer-session")
                         put("transport", "http-local-lan")
                     }.toString()
@@ -1047,6 +1107,7 @@ class LocalShareServer(
             Log.w(TAG, "HTTP client handling error: ${e.javaClass.simpleName}")
         } finally {
             activeSockets.remove(socket)
+            httpClientGate.release()
             try {
                 socket.close()
             } catch (_: Exception) {
@@ -1299,21 +1360,21 @@ class LocalShareServer(
             if (sentBytes > 0L && (contentLength < 0L || sentBytes >= contentLength) && reachedEndOfFile) {
                 val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
                 val reportedSize = if (totalSize > 0L) totalSize else sentBytes
-                onTransferCompleted(
-                    TransferHistoryEntity(
-                        fileName = safeDisplayName,
-                        sizeBytes = reportedSize,
-                        speedBytesPerSec = (sentBytes / sec).toLong(),
-                        direction = TransferDirection.SENT.name,
-                        status = TransferStatus.DONE.name,
-                        peerName = "Web ($remoteIp)",
-                        peerIp = remoteIp,
-                        protocol = "HTTP Web",
-                        localFilePath = null,
-                        mimeType = item.mimeType,
-                        transferKey = "web-dl:${stableShareId(item)}:$remoteIp:${startMs / 10_000L}"
-                    )
+                val completedEntity = TransferHistoryEntity(
+                    fileName = safeDisplayName,
+                    sizeBytes = reportedSize,
+                    speedBytesPerSec = (sentBytes / sec).toLong(),
+                    direction = TransferDirection.SENT.name,
+                    status = TransferStatus.DONE.name,
+                    peerName = "Web ($remoteIp)",
+                    peerIp = remoteIp,
+                    protocol = "HTTP Web",
+                    localFilePath = null,
+                    mimeType = item.mimeType,
+                    transferKey = "web-dl:${stableShareId(item)}:$remoteIp:${startMs / 10_000L}"
                 )
+                onTransferCompleted(completedEntity)
+                onBatchTransferCompleted?.invoke(TransferBatchCompletion(entity = completedEntity))
             }
         } catch (e: Exception) {
             Log.w(TAG, "Web download interrupted: ${e.javaClass.simpleName}")

@@ -8,6 +8,9 @@ import com.example.model.TransferDirection
 import com.example.model.TransferStatus
 import com.example.optimization.DevicePerformanceTier
 import com.example.optimization.SmartPerformanceEngine
+import com.example.reliability.DiagnosticCategory
+import com.example.reliability.DiagnosticSeverity
+import com.example.reliability.FastShareDiagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -82,8 +85,17 @@ class LocalShareClient(
     @Volatile
     private var cancelledByUser: Boolean = false
 
+    @Volatile
+    private var pausedByUser: Boolean = false
+
     fun cancelActiveSend() {
+        pausedByUser = false
         cancelledByUser = true
+        closeActiveSocketLocked()
+    }
+
+    fun pauseActiveSend() {
+        pausedByUser = true
         closeActiveSocketLocked()
     }
 
@@ -117,6 +129,7 @@ class LocalShareClient(
         // Ensure any previous socket is completely closed before starting a new transfer
         closeActiveSocketLocked()
         cancelledByUser = false
+        pausedByUser = false
 
         val transferId = buildStableTransferId(file.displayName, file.sizeBytes, targetIp)
         var lastResult = SendFileResult(
@@ -129,6 +142,15 @@ class LocalShareClient(
 
         val effectiveMaxAttempts = maxAttempts.coerceAtLeast(1)
         for (attempt in 1..effectiveMaxAttempts) {
+            if (pausedByUser) {
+                return@withContext SendFileResult(
+                    status = TransferStatus.PAUSED,
+                    bytesTransferred = lastResult.bytesTransferred,
+                    speedBytesPerSec = 0L,
+                    errorReason = "Paused",
+                    transferId = transferId
+                )
+            }
             if (cancelledByUser || !coroutineContext.isActive) {
                 return@withContext SendFileResult(
                     status = TransferStatus.CANCELLED,
@@ -142,11 +164,20 @@ class LocalShareClient(
             if (attempt > 1 && !isNetworkAvailable()) {
                 val recovered = waitForNetworkRecovery()
                 if (!recovered) {
+                    val interruptionStatus = when {
+                        pausedByUser -> TransferStatus.PAUSED
+                        cancelledByUser -> TransferStatus.CANCELLED
+                        else -> TransferStatus.FAILED
+                    }
                     return@withContext SendFileResult(
-                        status = if (cancelledByUser) TransferStatus.CANCELLED else TransferStatus.FAILED,
+                        status = interruptionStatus,
                         bytesTransferred = lastResult.bytesTransferred,
                         speedBytesPerSec = 0L,
-                        errorReason = if (cancelledByUser) "Cancelled" else "Network disconnected",
+                        errorReason = when (interruptionStatus) {
+                            TransferStatus.PAUSED -> "Paused"
+                            TransferStatus.CANCELLED -> "Cancelled"
+                            else -> "Network disconnected"
+                        },
                         transferId = transferId
                     )
                 }
@@ -171,21 +202,148 @@ class LocalShareClient(
 
             val shouldRetry = result.status == TransferStatus.FAILED &&
                 !cancelledByUser &&
+                !pausedByUser &&
                 coroutineContext.isActive &&
                 attempt < effectiveMaxAttempts &&
                 result.errorReason !in NON_RETRYABLE_ERRORS
 
             if (!shouldRetry) break
 
-            Log.d(TAG, "Transfer id=$transferId attempt $attempt failed (${result.errorReason}); scheduling auto-resume")
+            val backoffMs = (retryBaseDelayMs * (1L shl (attempt - 1).coerceAtMost(4)))
+                .coerceAtMost(reconnectWaitMaxMs.coerceAtLeast(retryBaseDelayMs))
+            Log.d(TAG, "Transfer id=$transferId attempt $attempt failed (${result.errorReason}); auto-resume in ${backoffMs}ms")
+            FastShareDiagnostics.record(
+                DiagnosticCategory.TRANSFER,
+                DiagnosticSeverity.WARN,
+                "SEND_RETRY",
+                "Transfer attempt $attempt/$effectiveMaxAttempts failed (${result.errorReason ?: "unknown"}); retrying in ${backoffMs}ms"
+            )
             if (!isNetworkAvailable()) {
                 waitForNetworkRecovery()
             } else {
-                delay(retryBaseDelayMs * attempt)
+                delay(backoffMs)
             }
         }
 
+        if (lastResult.status == TransferStatus.FAILED) {
+            FastShareDiagnostics.record(
+                DiagnosticCategory.TRANSFER,
+                DiagnosticSeverity.ERROR,
+                "SEND_FAILED",
+                "Send failed for ${file.displayName}: ${lastResult.errorReason ?: "unknown"}"
+            )
+        }
         lastResult
+    }
+
+    suspend fun sendText(
+        text: String,
+        targetIp: String,
+        targetPort: Int,
+        targetName: String,
+        pin: String,
+        senderName: String
+    ): SendFileResult = withContext(Dispatchers.IO) {
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) {
+            return@withContext SendFileResult(
+                status = TransferStatus.FAILED,
+                bytesTransferred = 0L,
+                speedBytesPerSec = 0L,
+                errorReason = "Empty text"
+            )
+        }
+        val payload = cleanText.toByteArray(StandardCharsets.UTF_8)
+        if (payload.size > 256 * 1024) {
+            return@withContext SendFileResult(
+                status = TransferStatus.FAILED,
+                bytesTransferred = 0L,
+                speedBytesPerSec = 0L,
+                errorReason = "Text exceeds 256 KB limit"
+            )
+        }
+
+        val socket = Socket()
+        val transferStartMs = System.currentTimeMillis()
+        try {
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(targetIp, targetPort), CONNECT_TIMEOUT_MS)
+            socket.soTimeout = HANDSHAKE_APPROVAL_READ_TIMEOUT_MS
+
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = BufferedOutputStream(socket.getOutputStream())
+
+            val fileName = "SharedText_${transferStartMs}.txt"
+            val meta = JSONObject().apply {
+                put("pin", pin.trim())
+                put("direct", pin.isBlank())
+                put("senderName", senderName)
+                put("fileName", fileName)
+                put("sizeBytes", payload.size.toLong())
+                put("mimeType", "text/plain")
+                put("turbo", true)
+                put("sha256", true)
+                put("isTextShare", true)
+            }
+            output.write((LocalShareServer.PROTOCOL_HEADER + "\n").toByteArray(StandardCharsets.UTF_8))
+            output.write((meta.toString() + "\n").toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+
+            val response = readAsciiLine(input) ?: return@withContext SendFileResult(
+                status = TransferStatus.FAILED,
+                bytesTransferred = 0L,
+                speedBytesPerSec = 0L,
+                errorReason = "No response from peer"
+            )
+            if (response != "OK") {
+                return@withContext SendFileResult(
+                    status = if (response == "REJECTED") TransferStatus.CANCELLED else TransferStatus.FAILED,
+                    bytesTransferred = 0L,
+                    speedBytesPerSec = 0L,
+                    errorReason = response
+                )
+            }
+
+            socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+            output.write(payload)
+            val hashHex = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+            output.write(("SHA256:$hashHex\n").toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+
+            val finalAck = readAsciiLine(input)
+            if (finalAck != "DONE") {
+                return@withContext SendFileResult(
+                    status = TransferStatus.FAILED,
+                    bytesTransferred = payload.size.toLong(),
+                    speedBytesPerSec = 0L,
+                    errorReason = finalAck ?: "No final confirmation from receiver"
+                )
+            }
+
+            val elapsedSec = ((System.currentTimeMillis() - transferStartMs).coerceAtLeast(1L)) / 1000.0
+            val speed = (payload.size / elapsedSec).toLong()
+            SendFileResult(
+                status = TransferStatus.DONE,
+                bytesTransferred = payload.size.toLong(),
+                speedBytesPerSec = speed
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            SendFileResult(
+                status = TransferStatus.FAILED,
+                bytesTransferred = 0L,
+                speedBytesPerSec = 0L,
+                errorReason = e.message ?: "Connection failed"
+            )
+        } finally {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private suspend fun waitForNetworkRecovery(): Boolean {
@@ -221,6 +379,16 @@ class LocalShareClient(
         val initialPlan = adapter.activePlan
         val socket = Socket()
         synchronized(socketLock) {
+            if (pausedByUser) {
+                try { socket.close() } catch (_: Exception) {}
+                return SendFileResult(
+                    status = TransferStatus.PAUSED,
+                    bytesTransferred = 0L,
+                    speedBytesPerSec = 0L,
+                    errorReason = "Paused",
+                    transferId = transferId
+                )
+            }
             if (cancelledByUser) {
                 try {
                     socket.close()
@@ -340,6 +508,16 @@ class LocalShareClient(
                 // Hash skipped prefix bytes when resuming so full-file SHA-256 matches receiver
                 var remainingToSkip = resumeOffset
                 while (remainingToSkip > 0L) {
+                    if (pausedByUser) {
+                        return SendFileResult(
+                            status = TransferStatus.PAUSED,
+                            bytesTransferred = sentBytes,
+                            speedBytesPerSec = 0L,
+                            errorReason = "Paused",
+                            transferId = transferId,
+                            resumedFromBytes = resumeOffset
+                        )
+                    }
                     if (cancelledByUser) {
                         return SendFileResult(
                             status = TransferStatus.CANCELLED,
@@ -371,6 +549,16 @@ class LocalShareClient(
                 var smoothedSpeedBps = 0L
 
                 while (sentBytes < file.sizeBytes) {
+                    if (pausedByUser) {
+                        return SendFileResult(
+                            status = TransferStatus.PAUSED,
+                            bytesTransferred = sentBytes,
+                            speedBytesPerSec = 0L,
+                            errorReason = "Paused",
+                            transferId = transferId,
+                            resumedFromBytes = resumeOffset
+                        )
+                    }
                     if (cancelledByUser) {
                         return SendFileResult(
                             status = TransferStatus.CANCELLED,
@@ -439,7 +627,8 @@ class LocalShareClient(
                                 integrityLabel = adapter.activePlan.integrityMode,
                                 isResuming = resumeOffset > 0L,
                                 currentFileIndex = batchIndex.coerceIn(1, batchTotal.coerceAtLeast(1)),
-                                totalFiles = batchTotal.coerceAtLeast(1)
+                                totalFiles = batchTotal.coerceAtLeast(1),
+                                canPause = true
                             )
                         )
                     }
@@ -483,7 +672,8 @@ class LocalShareClient(
                     integrityLabel = adapter.activePlan.integrityMode,
                     isResuming = resumeOffset > 0L,
                     currentFileIndex = batchIndex.coerceIn(1, batchTotal.coerceAtLeast(1)),
-                    totalFiles = batchTotal.coerceAtLeast(1)
+                    totalFiles = batchTotal.coerceAtLeast(1),
+                    canPause = false
                 )
             )
             return SendFileResult(
@@ -497,6 +687,7 @@ class LocalShareClient(
             throw ce
         } catch (e: Exception) {
             val friendlyError = when {
+                pausedByUser -> "Paused"
                 cancelledByUser -> "Cancelled"
                 e is NoRouteToHostException ->
                     "Peer unreachable on local network (check Wi-Fi/hotspot client isolation)"
@@ -506,8 +697,13 @@ class LocalShareClient(
                     "Peer refused connection (ensure Fast Share Receive is open on $targetIp)"
                 else -> e.message ?: "Connection failed"
             }
+            val exitStatus = when {
+                pausedByUser -> TransferStatus.PAUSED
+                cancelledByUser -> TransferStatus.CANCELLED
+                else -> TransferStatus.FAILED
+            }
             return SendFileResult(
-                status = if (cancelledByUser) TransferStatus.CANCELLED else TransferStatus.FAILED,
+                status = exitStatus,
                 bytesTransferred = sentBytes,
                 speedBytesPerSec = 0L,
                 errorReason = friendlyError,

@@ -10,6 +10,7 @@ import com.example.data.local.TransferSessionEntity
 import com.example.data.repository.TransferHistoryRepository
 import com.example.model.SelectedFileItem
 import com.example.model.TransferStatus
+import com.example.network.LanPeerDiscovery
 import com.example.network.LocalShareClient
 import com.example.network.LocalShareServer
 import com.example.network.NetworkUtils
@@ -837,5 +838,221 @@ class FastShareTransferTest {
             db.close()
         }
     }
+
+    @Test
+    fun `lan peer discovery probes live server info cleanly and clears when server stops`() = runBlocking {
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "4829" },
+            getDeviceName = { "Galaxy S24 Ultra" },
+            isAutoAccept = { false },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            onTransferCompleted = {}
+        )
+        server = srv
+        val (tcpPort, httpPort) = srv.start()
+        assertTrue(tcpPort > 0)
+        assertTrue(httpPort > 0)
+
+        val discovery = LanPeerDiscovery(context)
+        val found = discovery.probeSingleHost("127.0.0.1", httpPort)
+        assertNotNull("Expected LAN /info probe to discover running Fast Share server", found)
+        assertEquals("Galaxy S24 Ultra", found!!.name)
+        assertEquals(tcpPort, found.tcpPort)
+        assertEquals(httpPort, found.httpPort)
+        assertTrue(found.turboSupported)
+
+        srv.stop()
+        val afterStop = discovery.probeSingleHost("127.0.0.1", httpPort)
+        assertEquals(null, afterStop)
+    }
+
+    @Test
+    fun `trusted sender bypasses manual approval prompt while untrusted sender waits for approval`() = runBlocking {
+        val completedLatch = CountDownLatch(1)
+        val promptSeen = AtomicInteger(0)
+
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "5151" },
+            getDeviceName = { "TrustedReceiver" },
+            isAutoAccept = { false },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            isTrustedSender = { name, _ -> name.equals("TrustedFriend", ignoreCase = true) },
+            onTransferCompleted = { completedLatch.countDown() }
+        )
+        server = srv
+        val (tcpPort, _) = srv.start()
+
+        val srcFile = createTestFile("trusted_file.bin", 32 * 1024, seed = 13)
+        val item = SelectedFileItem(
+            uri = Uri.fromFile(srcFile),
+            displayName = srcFile.name,
+            sizeBytes = srcFile.length(),
+            mimeType = "application/octet-stream"
+        )
+        val client = LocalShareClient(context, engine)
+
+        // TrustedFriend must complete without waiting on pendingRequest
+        val trustedResult = client.sendFile(
+            file = item,
+            targetIp = "127.0.0.1",
+            targetPort = tcpPort,
+            targetName = "TrustedReceiver",
+            pin = "",
+            senderName = "TrustedFriend",
+            turboMode = true,
+            onProgress = {}
+        )
+        assertEquals(TransferStatus.DONE, trustedResult.status)
+        assertTrue(completedLatch.await(5, TimeUnit.SECONDS))
+        assertEquals(null, srv.pendingRequest.value)
+
+        // Untrusted Stranger must trigger manual approval prompt and fail/decline when declined
+        val strangerJob = async(Dispatchers.IO) {
+            client.sendFile(
+                file = item,
+                targetIp = "127.0.0.1",
+                targetPort = tcpPort,
+                targetName = "TrustedReceiver",
+                pin = "",
+                senderName = "Stranger",
+                turboMode = true,
+                onProgress = {}
+            )
+        }
+        val deadline = System.currentTimeMillis() + 4_000L
+        while (srv.pendingRequest.value == null && System.currentTimeMillis() < deadline) {
+            delay(20L)
+        }
+        val pending = srv.pendingRequest.value
+        assertNotNull("Expected manual prompt for untrusted sender", pending)
+        promptSeen.incrementAndGet()
+        srv.respondToRequest(pending!!.requestId, false)
+
+        val strangerResult = strangerJob.await()
+        assertEquals(1, promptSeen.get())
+        assertEquals(TransferStatus.CANCELLED, strangerResult.status)
+        assertEquals("REJECTED", strangerResult.errorReason)
+    }
+
+    @Test
+    fun `quick text and link share transmits UTF-8 payload with SHA-256 verification and invokes text callback`() = runBlocking {
+        val textLatch = CountDownLatch(1)
+        val batchLatch = CountDownLatch(1)
+        val receivedTexts = CopyOnWriteArrayList<com.example.model.ReceivedTextMessage>()
+        val batchCompletions = CopyOnWriteArrayList<TransferBatchCompletion>()
+
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "2026" },
+            getDeviceName = { "TextReceiver" },
+            isAutoAccept = { false },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            isTrustedSender = { name, _ -> name == "FriendPhone" },
+            onBatchTransferCompleted = {
+                batchCompletions.add(it)
+                batchLatch.countDown()
+            },
+            onTextMessageReceived = { msg ->
+                receivedTexts.add(msg)
+                textLatch.countDown()
+            },
+            onTransferCompleted = {}
+        )
+        server = srv
+        val (tcpPort, _) = srv.start()
+
+        val client = LocalShareClient(context, engine)
+        val messageText = "નમસ્તે! અહીં લિંક છે: https://example.com/share?id=42"
+        val res = client.sendText(
+            text = messageText,
+            targetIp = "127.0.0.1",
+            targetPort = tcpPort,
+            targetName = "TextReceiver",
+            pin = "",
+            senderName = "FriendPhone"
+        )
+
+        assertEquals(TransferStatus.DONE, res.status)
+        assertTrue(res.bytesTransferred > 0L)
+        assertTrue("Receiver text callback must fire", textLatch.await(5, TimeUnit.SECONDS))
+        assertTrue("Batch callback must fire", batchLatch.await(5, TimeUnit.SECONDS))
+        assertEquals(1, receivedTexts.size)
+        assertEquals("FriendPhone", receivedTexts.first().senderName)
+        assertEquals(messageText, receivedTexts.first().text)
+        assertTrue(batchCompletions.any { it.isTextShare })
+    }
+
+    @Test
+    fun `resolveFolderFiles handles non-tree uris safely without crashing`() {
+        val fakeTree = Uri.fromFile(tempSourceDir)
+        val resolved = NetworkUtils.resolveFolderFiles(context, fakeTree)
+        assertTrue(resolved.isEmpty())
+    }
+
+    @Test
+    fun `pauseActiveSend interrupts transfer cleanly with PAUSED status and info endpoint reports deviceModel and maxUploadBytes`() = runBlocking {
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "3344" },
+            getDeviceName = { "ModelReceiver" },
+            isAutoAccept = { false },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            getMaxTransferBytes = { 123_456_789L },
+            onTransferCompleted = {}
+        )
+        server = srv
+        val (tcpPort, httpPort) = srv.start()
+
+        // Verify /info JSON exposes deviceModel and maxUploadBytes
+        val infoConn = java.net.URL("http://127.0.0.1:$httpPort/info").openConnection() as java.net.HttpURLConnection
+        assertEquals(200, infoConn.responseCode)
+        val infoJson = JSONObject(infoConn.inputStream.bufferedReader().readText())
+        assertEquals("ModelReceiver", infoJson.getString("deviceName"))
+        assertTrue(infoJson.has("deviceModel"))
+        assertEquals(123_456_789L, infoJson.getLong("maxUploadBytes"))
+        infoConn.disconnect()
+
+        val srcFile = createTestFile("pause_me.bin", 64 * 1024)
+        val item = SelectedFileItem(
+            uri = Uri.fromFile(srcFile),
+            displayName = srcFile.name,
+            sizeBytes = srcFile.length(),
+            mimeType = "application/octet-stream"
+        )
+        val client = LocalShareClient(context, engine, retryBaseDelayMs = 50L)
+
+        val job = async(Dispatchers.IO) {
+            client.sendFile(
+                file = item,
+                targetIp = "127.0.0.1",
+                targetPort = tcpPort,
+                targetName = "ModelReceiver",
+                pin = "3344",
+                senderName = "Sender",
+                turboMode = true,
+                onProgress = {}
+            )
+        }
+
+        delay(200L)
+        client.pauseActiveSend()
+        val pausedResult = job.await()
+        assertEquals(TransferStatus.PAUSED, pausedResult.status)
+    }
 }
+
 

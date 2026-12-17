@@ -13,7 +13,7 @@ interface TransferSessionDao {
     @Query("SELECT * FROM transfer_sessions WHERE transferId = :transferId LIMIT 1")
     suspend fun getById(transferId: String): TransferSessionEntity?
 
-    @Query("SELECT * FROM transfer_sessions WHERE status IN ('IN_PROGRESS', 'INTERRUPTED') ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM transfer_sessions WHERE status IN ('IN_PROGRESS', 'INTERRUPTED', 'PAUSED') ORDER BY updatedAt DESC")
     suspend fun getResumableSessions(): List<TransferSessionEntity>
 
     @Query("DELETE FROM transfer_sessions WHERE transferId = :transferId")

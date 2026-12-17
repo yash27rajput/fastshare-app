@@ -58,6 +58,7 @@ class NsdDiscoveryManager(context: Context) {
             if (tcpPort <= 0) return
 
             val safeServiceName = "$SERVICE_PREFIX${deviceName.take(24).ifBlank { "Device" }}"
+            val modelLabel = "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().take(40)
             val serviceInfo = NsdServiceInfo().apply {
                 serviceName = safeServiceName
                 serviceType = SERVICE_TYPE
@@ -66,6 +67,9 @@ class NsdDiscoveryManager(context: Context) {
                     setAttribute("name", deviceName.take(32))
                     setAttribute("http", httpPort.toString())
                     setAttribute("turbo", if (turboEnabled) "1" else "0")
+                    if (modelLabel.isNotBlank()) {
+                        setAttribute("model", modelLabel)
+                    }
                 } catch (_: Exception) {
                     // TXT attributes best-effort
                 }
@@ -82,6 +86,12 @@ class NsdDiscoveryManager(context: Context) {
                     if (registrationListener === this) {
                         registeredServiceName = null
                         registrationListener = null
+                        com.example.reliability.FastShareDiagnostics.record(
+                            com.example.reliability.DiagnosticCategory.CONNECTIVITY,
+                            com.example.reliability.DiagnosticSeverity.WARN,
+                            "NSD_REG_FAILED",
+                            "NSD registration failed (code=$errorCode)"
+                        )
                     }
                 }
 
@@ -225,6 +235,8 @@ class NsdDiscoveryManager(context: Context) {
                             val httpPort = serviceInfo.attributes["http"]?.decodeToString()
                                 ?.toIntOrNull() ?: LocalShareServer.PREFERRED_HTTP_PORT
                             val turbo = serviceInfo.attributes["turbo"]?.decodeToString() != "0"
+                            val model = serviceInfo.attributes["model"]?.decodeToString()
+                                ?.trim()?.take(48).orEmpty()
 
                             val device = NearbyDevice(
                                 id = serviceInfo.serviceName,
@@ -233,7 +245,8 @@ class NsdDiscoveryManager(context: Context) {
                                 tcpPort = serviceInfo.port,
                                 httpPort = httpPort,
                                 protocolLabel = "NSD",
-                                turboSupported = turbo
+                                turboSupported = turbo,
+                                deviceModel = model
                             )
                             val updated = _discoveredDevices.value
                                 .filterNot { it.id == device.id || it.ipAddress == device.ipAddress } + device

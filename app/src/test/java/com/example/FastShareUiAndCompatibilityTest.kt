@@ -1,6 +1,9 @@
 package com.example
 
+import android.Manifest
 import android.app.Application
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -22,12 +25,20 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.FileCategory
+import com.example.data.local.FileSortOrder
+import com.example.data.local.StorageStatus
 import com.example.data.local.TransferHistoryEntity
+import com.example.data.repository.SettingsRepository
 import com.example.model.ActiveTransferState
 import com.example.model.AppLanguage
 import com.example.model.CompletedTransferFile
 import com.example.model.HistoryFilter
+import com.example.model.IncomingTransferRequest
 import com.example.model.NearbyDevice
+import com.example.model.PausedTransferState
+import com.example.model.ReceivedTextMessage
+import com.example.model.SelectedFileItem
 import com.example.model.ShareTab
 import com.example.model.ThemeMode
 import com.example.model.TransferCompleteSummary
@@ -39,17 +50,24 @@ import com.example.network.NetworkConnectivityStatus
 import com.example.network.NetworkUtils
 import com.example.service.TransferForegroundService
 import com.example.ui.components.ActiveTransferBanner
+import com.example.ui.components.DeleteFileConfirmDialog
 import com.example.ui.components.FastShareNavigationRail
 import com.example.ui.components.FastShareTopBar
+import com.example.ui.components.FileDetailsDialog
 import com.example.ui.components.FloatingCurvedNavDock
 import com.example.ui.components.ManualConnectDialog
+import com.example.ui.components.ReceivedTextDialog
+import com.example.ui.components.RenameFileDialog
 import com.example.ui.components.SettingsModalDialog
+import com.example.ui.components.TextShareDialog
 import com.example.ui.components.TransferCompleteDialog
 import com.example.ui.screens.HistoryTabContent
 import com.example.ui.screens.ReceiveTabContent
 import com.example.ui.screens.SendTabContent
 import com.example.ui.theme.FastShareTheme
 import com.example.viewmodel.FastShareViewModel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -623,4 +641,756 @@ class FastShareUiAndCompatibilityTest {
         assertTrue(viewedHistory)
         assertTrue(dismissed)
     }
+
+    @Test
+    fun `receive tab shows connected peer status automatically when another device is on network`() {
+        val guStrings = stringsFor(AppLanguage.GUJARATI)
+        val peer = NearbyDevice(
+            id = "lan-192.168.43.1:9090",
+            name = "Galaxy S24",
+            ipAddress = "192.168.43.1",
+            tcpPort = 9090,
+            protocolLabel = "Wi-Fi"
+        )
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = true) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    ReceiveTabContent(
+                        settings = UserSettings(deviceName = "My Phone", language = AppLanguage.GUJARATI),
+                        strings = guStrings,
+                        localIp = "192.168.43.18",
+                        connectivityStatus = NetworkConnectivityStatus(
+                            isWifiEnabled = true,
+                            isWifiConnected = true,
+                            localIp = "192.168.43.18"
+                        ),
+                        sessionPin = "4829",
+                        tcpPort = 9090,
+                        httpPort = 8080,
+                        isReceivingActive = true,
+                        sharedFilesCount = 0,
+                        pendingRequest = null,
+                        activeTransfer = null,
+                        connectedDevices = listOf(peer),
+                        isExpanded = false,
+                        onToggleReceiving = {},
+                        onRegeneratePin = {},
+                        onCopyWebUrl = {},
+                        onRespondIncoming = { _, _ -> },
+                        onCancelTransfer = {},
+                        onEnableWifi = {},
+                        onEnableHotspot = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("કનેક્ટેડ • Galaxy S24").assertIsDisplayed()
+        assertTrue(
+            composeTestRule.onAllNodesWithText("4829", substring = true)
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+    }
+
+    @Test
+    fun `completion notification posts to notification bar with gujarati summary and history intent`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val shadowNm = Shadows.shadowOf(nm)
+
+        val summary = TransferCompleteSummary(
+            direction = TransferDirection.RECEIVED,
+            peerName = "Pixel 9",
+            files = listOf(CompletedTransferFile("holiday_photo.jpg", 2_097_152L, TransferStatus.DONE)),
+            totalBytes = 2_097_152L,
+            averageSpeedBytesPerSec = 5_000_000L
+        )
+        TransferForegroundService.showCompletedNotification(app, summary, isGujarati = true)
+
+        val posted = shadowNm.allNotifications.lastOrNull {
+            it.channelId == TransferForegroundService.COMPLETE_CHANNEL_ID
+        }
+        assertTrue("Expected completion notification to be posted", posted != null)
+        assertEquals("ફાઇલ મળી ગઈ", posted!!.extras.getString(Notification.EXTRA_TITLE))
+        assertTrue(
+            posted.extras.getString(Notification.EXTRA_TEXT).orEmpty().contains("holiday_photo.jpg")
+        )
+        val pendingShadow = Shadows.shadowOf(posted.contentIntent)
+        assertTrue(
+            pendingShadow.savedIntent.getBooleanExtra(
+                TransferForegroundService.EXTRA_OPEN_HISTORY,
+                false
+            )
+        )
+    }
+
+    @Test
+    fun `view model automatically shows offline connectivity popup until dismissed and reopens when requested`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        var simulatedStatus = NetworkConnectivityStatus(
+            isWifiEnabled = false,
+            isWifiConnected = false,
+            isHotspotActive = false,
+            localIp = null
+        )
+        val vm = FastShareViewModel(app) { simulatedStatus.localIp to simulatedStatus }
+        try {
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (!vm.isAppReady.value && System.currentTimeMillis() < deadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(25L)
+            }
+            assertTrue(vm.isAppReady.value)
+            assertFalse(vm.connectivityStatus.value.isReadyForSharing)
+            assertTrue(
+                "Offline startup should automatically trigger connectivity popup",
+                vm.showConnectivityPrompt.value
+            )
+
+            vm.dismissConnectivityPrompt()
+            assertFalse(vm.showConnectivityPrompt.value)
+
+            // Refresh while still offline should respect explicit dismissal
+            vm.refreshNetworkState(handleReconnect = false)
+            Thread.sleep(100L)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(vm.showConnectivityPrompt.value)
+
+            // Transitioning back online clears dismissal; dropping offline again re-shows popup
+            simulatedStatus = NetworkConnectivityStatus(
+                isWifiEnabled = true,
+                isWifiConnected = true,
+                localIp = "192.168.1.44"
+            )
+            vm.refreshNetworkState(handleReconnect = false)
+            val onlineDeadline = System.currentTimeMillis() + 2_000L
+            while (vm.connectivityStatus.value.isReadyForSharing.not() && System.currentTimeMillis() < onlineDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(25L)
+            }
+            assertFalse(vm.showConnectivityPrompt.value)
+
+            simulatedStatus = NetworkConnectivityStatus()
+            vm.refreshNetworkState(handleReconnect = false)
+            val offlineAgainDeadline = System.currentTimeMillis() + 2_000L
+            while (!vm.showConnectivityPrompt.value && System.currentTimeMillis() < offlineAgainDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(25L)
+            }
+            assertTrue(vm.showConnectivityPrompt.value)
+
+            // Explicit dismiss and reopen resets dismissal and shows popup again while offline
+            vm.dismissConnectivityPrompt()
+            assertFalse(vm.showConnectivityPrompt.value)
+            vm.openConnectivityPromptIfNeeded()
+            val reopenDeadline = System.currentTimeMillis() + 2_000L
+            while (!vm.showConnectivityPrompt.value && System.currentTimeMillis() < reopenDeadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(25L)
+            }
+            assertTrue(vm.showConnectivityPrompt.value)
+        } finally {
+            val onClearedMethod = androidx.lifecycle.ViewModel::class.java.getDeclaredMethod("onCleared")
+            onClearedMethod.isAccessible = true
+            onClearedMethod.invoke(vm)
+        }
+    }
+
+    @Test
+    fun `history tab shows in-app active transfer banner during live file transfer`() {
+        val guStrings = stringsFor(AppLanguage.GUJARATI)
+        val liveTransfer = ActiveTransferState(
+            fileName = "backup_archive.zip",
+            peerName = "OnePlus 13",
+            direction = TransferDirection.RECEIVED,
+            transferredBytes = 40L * 1024L * 1024L,
+            totalBytes = 100L * 1024L * 1024L,
+            speedBytesPerSec = 10L * 1024L * 1024L,
+            isTurbo = true
+        )
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = true) {
+                HistoryTabContent(
+                    history = emptyList(),
+                    filter = HistoryFilter.ALL,
+                    strings = guStrings,
+                    isExpanded = false,
+                    onFilterChange = {},
+                    onOpenEntry = {},
+                    onDeleteEntry = {},
+                    onRequestClearAll = {},
+                    activeTransfer = liveTransfer,
+                    onCancelTransfer = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("backup_archive.zip").assertIsDisplayed()
+        composeTestRule.onNodeWithText("40%").assertIsDisplayed()
+    }
+
+    @Test
+    fun `send tab folder button, quick text button, and device trust star trigger callbacks cleanly`() {
+        var folderPicked = false
+        var textDialogOpened = false
+        var toggledTrustDevice: String? = null
+        val enStrings = stringsFor(AppLanguage.ENGLISH)
+        val peer = NearbyDevice(
+            id = "peer_trusted_test",
+            name = "Pixel 8a",
+            ipAddress = "192.168.1.77",
+            tcpPort = 9090
+        )
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = false) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    SendTabContent(
+                        settings = UserSettings(
+                            deviceName = "Tester",
+                            language = AppLanguage.ENGLISH,
+                            trustedDevices = setOf("Pixel 8a")
+                        ),
+                        strings = enStrings,
+                        localIp = "192.168.1.10",
+                        connectivityStatus = NetworkConnectivityStatus(
+                            isWifiEnabled = true,
+                            isWifiConnected = true,
+                            localIp = "192.168.1.10"
+                        ),
+                        httpPort = 8080,
+                        sessionPin = "1234",
+                        isServerActive = true,
+                        selectedFiles = emptyList(),
+                        nearbyDevices = listOf(peer),
+                        isScanning = false,
+                        activeTransfer = null,
+                        onPickFiles = {},
+                        onPickPhotos = {},
+                        onRemoveFile = {},
+                        onClearFiles = {},
+                        onRescanDevices = {},
+                        onOpenManualConnect = {},
+                        onSendToDevice = {},
+                        onCopyWebUrl = {},
+                        onToggleServer = {},
+                        onCancelTransfer = {},
+                        onPickFolder = { folderPicked = true },
+                        onOpenTextShare = { textDialogOpened = true },
+                        trustedDevices = setOf("Pixel 8a"),
+                        onToggleTrustedDevice = { toggledTrustDevice = it }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("select_folder_button").performClick()
+        composeTestRule.onNodeWithTag("open_text_share_button").performClick()
+        composeTestRule.onNodeWithText("Trusted • Connected • Tap to send").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("trust_device_192.168.1.77").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        assertTrue(folderPicked)
+        assertTrue(textDialogOpened)
+        assertEquals("Pixel 8a", toggledTrustDevice)
+    }
+
+    @Test
+    fun `receive tab incoming request includes always trust toggle when accepting`() {
+        var acceptedId: String? = null
+        var acceptedFlag = false
+        var trustedFlag = false
+        val enStrings = stringsFor(AppLanguage.ENGLISH)
+        val req = IncomingTransferRequest(
+            requestId = "req_99",
+            senderName = "Redmi Note 13",
+            senderIp = "192.168.1.60",
+            fileName = "notes.pdf",
+            sizeBytes = 1024L,
+            protocol = "TCP"
+        )
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = false) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    ReceiveTabContent(
+                        settings = UserSettings(deviceName = "Receiver", language = AppLanguage.ENGLISH),
+                        strings = enStrings,
+                        localIp = "192.168.1.10",
+                        connectivityStatus = NetworkConnectivityStatus(
+                            isWifiEnabled = true,
+                            isWifiConnected = true,
+                            localIp = "192.168.1.10"
+                        ),
+                        sessionPin = "4829",
+                        tcpPort = 9090,
+                        httpPort = 8080,
+                        isReceivingActive = true,
+                        sharedFilesCount = 0,
+                        pendingRequest = req,
+                        activeTransfer = null,
+                        onToggleReceiving = {},
+                        onRegeneratePin = {},
+                        onCopyWebUrl = {},
+                        onRespondIncoming = { _, _ -> },
+                        onCancelTransfer = {},
+                        onEnableWifi = {},
+                        onEnableHotspot = {},
+                        onRespondIncomingWithTrust = { id, accept, trust ->
+                            acceptedId = id
+                            acceptedFlag = accept
+                            trustedFlag = trust
+                        }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("trust_incoming_sender_toggle").performClick()
+        composeTestRule.onNodeWithTag("accept_incoming_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals("req_99", acceptedId)
+        assertTrue(acceptedFlag)
+        assertTrue(trustedFlag)
+    }
+
+    @Test
+    fun `history search bar filters live and failed sent entry shows working retry button`() {
+        var searchQuery = ""
+        var retriedId = -1L
+        val enStrings = stringsFor(AppLanguage.ENGLISH)
+        val failedSent = TransferHistoryEntity(
+            id = 101L,
+            fileName = "tax_report_2026.pdf",
+            sizeBytes = 2048L,
+            speedBytesPerSec = 0L,
+            direction = TransferDirection.SENT.name,
+            status = TransferStatus.FAILED.name,
+            peerName = "OnePlus 12",
+            peerIp = "192.168.1.40",
+            protocol = "TCP",
+            localFilePath = "content://media/external/file/101",
+            mimeType = "application/pdf",
+            transferKey = "send:101"
+        )
+        val doneReceived = TransferHistoryEntity(
+            id = 102L,
+            fileName = "family_pic.jpg",
+            sizeBytes = 4096L,
+            speedBytesPerSec = 1024L * 1024L,
+            direction = TransferDirection.RECEIVED.name,
+            status = TransferStatus.DONE.name,
+            peerName = "Pixel 9",
+            peerIp = "192.168.1.41",
+            protocol = "TCP",
+            localFilePath = null,
+            mimeType = "image/jpeg",
+            transferKey = "recv:102"
+        )
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = false) {
+                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    HistoryTabContent(
+                        history = listOf(failedSent, doneReceived),
+                        filter = HistoryFilter.ALL,
+                        strings = enStrings,
+                        onFilterChange = {},
+                        onOpenEntry = {},
+                        onDeleteEntry = {},
+                        onRequestClearAll = {},
+                        searchQuery = searchQuery,
+                        onSearchQueryChange = { searchQuery = it },
+                        onRetryEntry = { retriedId = it.id }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("history_search_input").assertIsDisplayed()
+        composeTestRule.onNodeWithText("tax_report_2026.pdf").assertIsDisplayed()
+        composeTestRule.onNodeWithText("family_pic.jpg").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("retry_history_101").performClick()
+        assertEquals(101L, retriedId)
+
+        // Filter directly via HistoryTabContent with query
+        composeTestRule.onNodeWithTag("history_search_input").performTextInput("Pixel")
+        composeTestRule.waitForIdle()
+        assertEquals("Pixel", searchQuery)
+    }
+
+    @Test
+    fun `text share dialog pastes clipboard and received text dialog exposes open url and copy actions`() {
+        var sentText = ""
+        var sentTargetName = ""
+        var copiedText = ""
+        var openedUrl = ""
+        val enStrings = stringsFor(AppLanguage.ENGLISH)
+        val target = NearbyDevice("d1", "Galaxy Tab", "192.168.1.88", 9090)
+        val showReceivedState = androidx.compose.runtime.mutableStateOf(false)
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = false) {
+                Column {
+                    if (!showReceivedState.value) {
+                        TextShareDialog(
+                            strings = enStrings,
+                            nearbyDevices = listOf(target),
+                            clipboardText = "https://android.com/jetpack",
+                            onDismiss = {},
+                            onOpenManualConnect = {},
+                            onSendText = { txt, dev ->
+                                sentText = txt
+                                sentTargetName = dev.name
+                            }
+                        )
+                    } else {
+                        ReceivedTextDialog(
+                            message = ReceivedTextMessage("Galaxy Tab", "192.168.1.88", "Visit https://example.org/docs now"),
+                            strings = enStrings,
+                            onCopyText = { copiedText = it },
+                            onOpenUrl = { openedUrl = it },
+                            onDismiss = {}
+                        )
+                    }
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("text_share_paste_button").performClick()
+        composeTestRule.onNodeWithTag("text_share_send_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals("https://android.com/jetpack", sentText)
+        assertEquals("Galaxy Tab", sentTargetName)
+
+        showReceivedState.value = true
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("received_text_open_url_button").performClick()
+        composeTestRule.onNodeWithTag("received_text_copy_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals("https://example.org/docs", openedUrl)
+        assertEquals("Visit https://example.org/docs now", copiedText)
+    }
+
+    @Test
+    fun `settings dialog persists trusted device removal and feedback alerts toggle, and repository stores trusted devices`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = SettingsRepository(context)
+        repo.setTrustedDevice("Pixel 9", trusted = true)
+        assertTrue(repo.settingsFlow.first().trustedDevices.contains("Pixel 9"))
+        repo.setTrustedDevice("Pixel 9", trusted = false)
+        assertFalse(repo.settingsFlow.first().trustedDevices.contains("Pixel 9"))
+
+        var saved: UserSettings? = null
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = false) {
+                SettingsModalDialog(
+                    currentSettings = UserSettings(
+                        deviceName = "My Phone",
+                        language = AppLanguage.ENGLISH,
+                        trustedDevices = setOf("Pixel 9"),
+                        feedbackAlertsEnabled = true
+                    ),
+                    onPickSaveFolder = {},
+                    onResetSaveFolder = {},
+                    onDismiss = {},
+                    onSave = { saved = it }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("settings_feedback_alerts_switch").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("remove_trusted_Pixel 9").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("settings_save_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(false, saved?.feedbackAlertsEnabled)
+        assertTrue(saved?.trustedDevices?.isEmpty() == true)
+    }
+
+    @Test
+    fun `transfer complete dialog shows retry button for failed sent files and text notification posts cleanly`() {
+        var retryClicked = false
+        val enStrings = stringsFor(AppLanguage.ENGLISH)
+        val summary = TransferCompleteSummary(
+            direction = TransferDirection.SENT,
+            peerName = "Pixel 9",
+            files = listOf(
+                CompletedTransferFile("ok.jpg", 1024L, TransferStatus.DONE),
+                CompletedTransferFile(
+                    fileName = "broken.mp4",
+                    sizeBytes = 2048L,
+                    status = TransferStatus.FAILED,
+                    sourceUri = "content://media/external/video/5"
+                )
+            ),
+            totalBytes = 1024L,
+            peerIp = "192.168.1.99"
+        )
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = false) {
+                TransferCompleteDialog(
+                    summary = summary,
+                    strings = enStrings,
+                    onViewHistory = {},
+                    onDismiss = {},
+                    onRetryFailed = { retryClicked = true }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("transfer_complete_retry_button").performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(retryClicked)
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        TransferForegroundService.showTextNotification(app, "FriendPhone", "Hello link", isGujarati = true)
+        val posted = Shadows.shadowOf(nm).allNotifications.lastOrNull {
+            it.channelId == TransferForegroundService.COMPLETE_CHANNEL_ID
+        }
+        assertTrue("Expected text notification to be posted", posted != null)
+        assertEquals("FriendPhone તરફથી ટેક્સ્ટ મળ્યો", posted!!.extras.getString(Notification.EXTRA_TITLE))
+    }
+
+    @Test
+    fun `active transfer banner pause button and send tab resume, duplicate, and router isolation UI work cleanly`() {
+        var pausedClicked = false
+        var resumedClicked = false
+        var discardedClicked = false
+        val enStrings = stringsFor(AppLanguage.ENGLISH)
+        val device = NearbyDevice("d1", "OnePlus 13", "192.168.1.50", 9090)
+        val pausedState = PausedTransferState(
+            device = device,
+            remainingFiles = listOf(SelectedFileItem(Uri.parse("file:///tmp/a.mp4"), "a.mp4", 1024L, "video/mp4")),
+            currentFileName = "a.mp4",
+            transferredBytes = 512L,
+            totalBytes = 1024L,
+            pin = "",
+            completedCount = 0,
+            totalFiles = 1
+        )
+        val activeState = ActiveTransferState(
+            fileName = "movie.mp4",
+            peerName = "OnePlus 13",
+            direction = TransferDirection.SENT,
+            transferredBytes = 500L,
+            totalBytes = 1000L,
+            speedBytesPerSec = 1000L,
+            isTurbo = true,
+            canPause = true
+        )
+
+        val showPausedOnly = androidx.compose.runtime.mutableStateOf(false)
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = false) {
+                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    SendTabContent(
+                        settings = UserSettings(deviceName = "MyPhone", language = AppLanguage.ENGLISH),
+                        strings = enStrings,
+                        localIp = "192.168.1.10",
+                        connectivityStatus = NetworkConnectivityStatus(
+                            isWifiEnabled = true,
+                            isWifiConnected = true,
+                            localIp = "192.168.1.10"
+                        ),
+                        httpPort = 8080,
+                        sessionPin = "1234",
+                        isServerActive = true,
+                        selectedFiles = listOf(SelectedFileItem(Uri.parse("file:///tmp/dup.pdf"), "dup.pdf", 2048L, "application/pdf")),
+                        nearbyDevices = emptyList(),
+                        isScanning = false,
+                        activeTransfer = if (showPausedOnly.value) null else activeState,
+                        onPickFiles = {},
+                        onPickPhotos = {},
+                        onRemoveFile = {},
+                        onClearFiles = {},
+                        onRescanDevices = {},
+                        onOpenManualConnect = {},
+                        onSendToDevice = {},
+                        onCopyWebUrl = {},
+                        onToggleServer = {},
+                        onCancelTransfer = {},
+                        pausedTransfer = pausedState,
+                        onPauseTransfer = { pausedClicked = true },
+                        onResumeTransfer = { resumedClicked = true },
+                        onDiscardPausedTransfer = { discardedClicked = true },
+                        duplicateFileNames = listOf("dup.pdf"),
+                        isLowStorage = true,
+                        isRouterIsolationLikely = true
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("pause_transfer_button").performClick()
+        composeTestRule.onNodeWithTag("duplicate_files_warning").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("low_storage_warning").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("router_isolation_hint").performScrollTo().assertIsDisplayed()
+
+        showPausedOnly.value = true
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("paused_transfer_banner").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("resume_transfer_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("discard_paused_transfer_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        assertTrue(pausedClicked)
+        assertTrue(resumedClicked)
+        assertTrue(discardedClicked)
+    }
+
+    @Test
+    fun `history categories, sort chip, storage bar, and file management modals operate cleanly`() {
+        var selectedCategory = FileCategory.ALL
+        var selectedSort = FileSortOrder.DATE_DESC
+        var cleanedTemp = false
+        var inspected: TransferHistoryEntity? = null
+        var sharedClicked = false
+        var renamedTo: String? = null
+        var deletedConfirmed = false
+
+        val enStrings = stringsFor(AppLanguage.ENGLISH)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val receivedDir = com.example.data.local.FileManagerHelper.receivedRootDir(context).apply { mkdirs() }
+        val realFile = File(receivedDir, "app_v1.apk").apply { writeBytes(ByteArray(128)) }
+
+        try {
+            val apkEntry = TransferHistoryEntity(
+                id = 55L,
+                fileName = "app_v1.apk",
+                sizeBytes = 128L,
+                speedBytesPerSec = 0L,
+                direction = TransferDirection.RECEIVED.name,
+                status = TransferStatus.DONE.name,
+                peerName = "Sender",
+                peerIp = "192.168.1.30",
+                protocol = "TCP",
+                localFilePath = realFile.absolutePath,
+                mimeType = "application/vnd.android.package-archive"
+            )
+
+            val mode = androidx.compose.runtime.mutableStateOf("history")
+            composeTestRule.setContent {
+                FastShareTheme(darkTheme = false, isGujarati = false) {
+                    when (mode.value) {
+                        "history" -> Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                            HistoryTabContent(
+                                history = listOf(apkEntry),
+                                filter = HistoryFilter.ALL,
+                                strings = enStrings,
+                                onFilterChange = {},
+                                onOpenEntry = {},
+                                onDeleteEntry = {},
+                                onRequestClearAll = {},
+                                selectedCategory = selectedCategory,
+                                onCategoryChange = { selectedCategory = it },
+                                sortOrder = selectedSort,
+                                onSortOrderChange = { selectedSort = it },
+                                storageStatus = StorageStatus(
+                                    availableBytes = 2L * 1024L * 1024L * 1024L,
+                                    totalBytes = 16L * 1024L * 1024L * 1024L,
+                                    tempPartialBytes = 4096L,
+                                    isLowStorage = false
+                                ),
+                                onCleanTempFiles = { cleanedTemp = true },
+                                onInspectEntry = { inspected = it }
+                            )
+                        }
+                        "details" -> FileDetailsDialog(
+                            entry = apkEntry,
+                            strings = enStrings,
+                            isGujarati = false,
+                            onOpen = {},
+                            onShare = { sharedClicked = true },
+                            onRequestRename = { mode.value = "rename" },
+                            onRequestDeleteFile = { mode.value = "delete" },
+                            onDismiss = {}
+                        )
+                        "rename" -> RenameFileDialog(
+                            entry = apkEntry,
+                            strings = enStrings,
+                            onDismiss = {},
+                            onConfirm = { renamedTo = it }
+                        )
+                        "delete" -> DeleteFileConfirmDialog(
+                            entry = apkEntry,
+                            strings = enStrings,
+                            onDismiss = {},
+                            onConfirm = { deletedConfirmed = true }
+                        )
+                    }
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("history_cat_apk").performScrollTo().performClick()
+            composeTestRule.onNodeWithTag("history_sort_chip").performScrollTo().performClick()
+            composeTestRule.onNodeWithTag("storage_status_bar").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("clean_temp_files_chip").performScrollTo().performClick()
+            composeTestRule.onNodeWithTag("history_row_55").performScrollTo().performClick()
+            composeTestRule.waitForIdle()
+
+            assertEquals(FileCategory.APK, selectedCategory)
+            assertEquals(FileSortOrder.NAME_ASC, selectedSort)
+            assertTrue(cleanedTemp)
+            assertEquals(55L, inspected?.id)
+
+            // Verify FileDetailsDialog, RenameFileDialog, and DeleteFileConfirmDialog
+            mode.value = "details"
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("file_details_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("file_detail_share_button").performClick()
+            assertTrue(sharedClicked)
+
+            composeTestRule.onNodeWithTag("file_detail_rename_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("rename_file_input").performTextClearance()
+            composeTestRule.onNodeWithTag("rename_file_input").performTextInput("app_v2.apk")
+            composeTestRule.onNodeWithTag("rename_file_confirm_button").performClick()
+            composeTestRule.waitForIdle()
+            assertEquals("app_v2.apk", renamedTo)
+
+            mode.value = "delete"
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("delete_file_confirm_button").performClick()
+            composeTestRule.waitForIdle()
+            assertTrue(deletedConfirmed)
+        } finally {
+            receivedDir.deleteRecursively()
+        }
+    }
 }
+

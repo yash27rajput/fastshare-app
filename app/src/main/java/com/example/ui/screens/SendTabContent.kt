@@ -53,6 +53,7 @@ import com.example.model.ActiveTransferState
 import com.example.model.FastShareStrings
 import com.example.model.FormatUtils
 import com.example.model.NearbyDevice
+import com.example.model.PausedTransferState
 import com.example.model.SelectedFileItem
 import com.example.model.UserSettings
 import com.example.network.NetworkConnectivityStatus
@@ -89,10 +90,22 @@ fun SendTabContent(
     onCopyWebUrl: (String) -> Unit,
     onToggleServer: () -> Unit,
     onCancelTransfer: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onPickFolder: () -> Unit = {},
+    onOpenTextShare: () -> Unit = {},
+    trustedDevices: Set<String> = emptySet(),
+    onToggleTrustedDevice: (String) -> Unit = {},
+    pausedTransfer: PausedTransferState? = null,
+    onPauseTransfer: () -> Unit = {},
+    onResumeTransfer: () -> Unit = {},
+    onDiscardPausedTransfer: () -> Unit = {},
+    duplicateFileNames: List<String> = emptyList(),
+    isLowStorage: Boolean = false,
+    isRouterIsolationLikely: Boolean = false
 ) {
     val fastShareColors = LocalFastShareColors.current
     var showBrowserShare by rememberSaveable { mutableStateOf(false) }
+    var showAllSelected by rememberSaveable { mutableStateOf(false) }
 
     // Step 1: Pick files & preview selected files
     val step1PickFilesSection: @Composable () -> Unit = {
@@ -181,15 +194,115 @@ fun SendTabContent(
                     }
                 }
 
+                // Compact secondary actions: Folder sharing + Quick Text / Link sharing
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilledTonalButton(
+                        onClick = onPickFolder,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = fastShareColors.cardHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                        contentPadding = PaddingValues(vertical = 10.dp, horizontal = 12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("select_folder_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.CreateNewFolder,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = strings.pickFolderAction,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = onOpenTextShare,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = fastShareColors.cardHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                        contentPadding = PaddingValues(vertical = 10.dp, horizontal = 12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("open_text_share_button")
+                    ) {
+                        Icon(
+                            imageVector = FastShareIcons.Chat,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = strings.shareTextAction,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
                 AnimatedVisibility(visible = selectedFiles.isNotEmpty()) {
+                    val visibleFiles = if (showAllSelected || selectedFiles.size <= 20) {
+                        selectedFiles
+                    } else {
+                        selectedFiles.take(20)
+                    }
                     Column(
                         modifier = Modifier.padding(top = 2.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        selectedFiles.forEach { file ->
+                        visibleFiles.forEach { file ->
                             SelectedFileRow(
                                 file = file,
                                 onRemove = { onRemoveFile(file.uri) }
+                            )
+                        }
+                        if (selectedFiles.size > 20 && !showAllSelected) {
+                            TextButton(
+                                onClick = { showAllSelected = true },
+                                modifier = Modifier
+                                    .align(Alignment.CenterHorizontally)
+                                    .testTag("show_more_selected_files_button")
+                            ) {
+                                Text("${strings.showMoreHistory} (+${selectedFiles.size - 20})")
+                            }
+                        }
+                        if (duplicateFileNames.isNotEmpty()) {
+                            Text(
+                                text = "${strings.duplicateFileWarningPrefix} ${duplicateFileNames.take(3).joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .padding(horizontal = 4.dp)
+                                    .testTag("duplicate_files_warning")
+                            )
+                        }
+                        if (isLowStorage) {
+                            Text(
+                                text = strings.lowStorageWarning,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .padding(horizontal = 4.dp)
+                                    .testTag("low_storage_warning")
                             )
                         }
                     }
@@ -299,13 +412,29 @@ fun SendTabContent(
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             nearbyDevices.forEach { device ->
+                                val isTrusted = trustedDevices.any { it.equals(device.name, ignoreCase = true) }
                                 NearbyDeviceRow(
                                     device = device,
                                     strings = strings,
+                                    isTrusted = isTrusted,
+                                    onToggleTrust = { onToggleTrustedDevice(device.name) },
                                     onSend = { onSendToDevice(device) }
                                 )
                             }
                         }
+                    }
+
+                    if (nearbyDevices.isEmpty() && isRouterIsolationLikely && !isScanning) {
+                        Text(
+                            text = strings.routerIsolationHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp)
+                                .testTag("router_isolation_hint")
+                        )
                     }
 
                     // Direct IP connect option
@@ -426,8 +555,64 @@ fun SendTabContent(
                 ActiveTransferBanner(
                     transfer = transfer,
                     strings = strings,
-                    onCancel = onCancelTransfer
+                    onCancel = onCancelTransfer,
+                    onPause = if (transfer.canPause) onPauseTransfer else null
                 )
+            }
+        }
+
+        AnimatedVisibility(visible = activeTransfer == null && pausedTransfer != null) {
+            pausedTransfer?.let { paused ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("paused_transfer_banner"),
+                    shape = RoundedCornerShape(22.dp),
+                    color = fastShareColors.card,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.pausedTransferTitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "${paused.currentFileName} • ${paused.device.name}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(
+                            onClick = onDiscardPausedTransfer,
+                            modifier = Modifier.testTag("discard_paused_transfer_button")
+                        ) {
+                            Text(strings.discardAction)
+                        }
+                        Button(
+                            onClick = onResumeTransfer,
+                            shape = CircleShape,
+                            modifier = Modifier.testTag("resume_transfer_button")
+                        ) {
+                            Icon(
+                                imageVector = FastShareIcons.PlayArrow,
+                                contentDescription = stringResource(R.string.cd_resume_transfer),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(strings.resumeAction)
+                        }
+                    }
+                }
             }
         }
 
@@ -466,10 +651,12 @@ private fun SelectedFileRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (file.mimeType.startsWith("image/")) {
+            val isMedia = file.mimeType.startsWith("image/") || file.mimeType.startsWith("video/")
+            if (isMedia) {
                 LocalImageThumbnail(
                     uri = file.uri,
                     contentDescription = file.displayName,
+                    isVideo = file.mimeType.startsWith("video/"),
                     modifier = Modifier
                         .size(38.dp)
                         .clip(RoundedCornerShape(10.dp))
@@ -525,6 +712,8 @@ private fun SelectedFileRow(
 private fun NearbyDeviceRow(
     device: NearbyDevice,
     strings: FastShareStrings,
+    isTrusted: Boolean,
+    onToggleTrust: () -> Unit,
     onSend: () -> Unit
 ) {
     val fastShareColors = LocalFastShareColors.current
@@ -540,7 +729,7 @@ private fun NearbyDeviceRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -571,21 +760,42 @@ private fun NearbyDeviceRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val baseStatus = if (!device.prefilledPin.isNullOrBlank()) {
+                        strings.pinSavedShort
+                    } else {
+                        strings.deviceReadyShort
+                    }
+                    val statusWithTrust = if (isTrusted) {
+                        "${strings.trustedBadge} • $baseStatus"
+                    } else {
+                        baseStatus
+                    }
+                    val statusText = if (device.deviceModel.isNotBlank()) {
+                        "$statusWithTrust • ${device.deviceModel}"
+                    } else {
+                        statusWithTrust
+                    }
                     Text(
-                        text = if (!device.prefilledPin.isNullOrBlank()) {
-                            strings.pinSavedShort
-                        } else {
-                            strings.deviceReadyShort
-                        },
+                        text = statusText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (isTrusted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
+            IconButton(
+                onClick = onToggleTrust,
+                modifier = Modifier.testTag("trust_device_${device.ipAddress}")
+            ) {
+                Icon(
+                    imageVector = if (isTrusted) FastShareIcons.Star else FastShareIcons.StarBorder,
+                    contentDescription = if (isTrusted) strings.untrustDeviceAction else strings.trustDeviceAction,
+                    tint = if (isTrusted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
 
             Surface(
                 shape = CircleShape,
@@ -595,7 +805,7 @@ private fun NearbyDeviceRow(
                     text = strings.sendAction,
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                 )
             }
         }

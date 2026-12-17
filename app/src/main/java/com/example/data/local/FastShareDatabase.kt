@@ -8,13 +8,14 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [TransferHistoryEntity::class, TransferSessionEntity::class],
-    version = 2,
+    entities = [TransferHistoryEntity::class, TransferSessionEntity::class, SavedPeerEntity::class],
+    version = 3,
     exportSchema = false
 )
 abstract class FastShareDatabase : RoomDatabase() {
     abstract fun transferHistoryDao(): TransferHistoryDao
     abstract fun transferSessionDao(): TransferSessionDao
+    abstract fun savedPeerDao(): SavedPeerDao
 
     companion object {
         @Volatile
@@ -62,6 +63,26 @@ abstract class FastShareDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `saved_peers` (
+                        `ipAddress` TEXT NOT NULL,
+                        `deviceName` TEXT NOT NULL,
+                        `deviceModel` TEXT NOT NULL,
+                        `tcpPort` INTEGER NOT NULL,
+                        `httpPort` INTEGER NOT NULL,
+                        `protocolLabel` TEXT NOT NULL,
+                        `isTrusted` INTEGER NOT NULL,
+                        `lastSeenAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`ipAddress`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): FastShareDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -69,7 +90,7 @@ abstract class FastShareDatabase : RoomDatabase() {
                     FastShareDatabase::class.java,
                     "fast_share_history.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigrationOnDowngrade(true)
                     .build()
                     .also { instance = it }

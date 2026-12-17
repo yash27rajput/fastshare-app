@@ -11,14 +11,23 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.FastShareDatabase
+import com.example.data.local.FileCategory
+import com.example.data.local.FileManagerHelper
+import com.example.data.local.FileSortOrder
+import com.example.data.local.SavedPeerEntity
+import com.example.data.local.StorageStatus
 import com.example.data.local.TransferHistoryEntity
+import com.example.data.local.TransferSessionEntity
 import com.example.data.repository.SettingsRepository
 import com.example.data.repository.TransferHistoryRepository
 import com.example.model.ActiveTransferState
+import com.example.model.AppLanguage
 import com.example.model.CompletedTransferFile
 import com.example.model.HistoryFilter
 import com.example.model.IncomingTransferRequest
 import com.example.model.NearbyDevice
+import com.example.model.PausedTransferState
+import com.example.model.ReceivedTextMessage
 import com.example.model.SelectedFileItem
 import com.example.model.ShareTab
 import com.example.model.TransferCompleteSummary
@@ -26,6 +35,7 @@ import com.example.model.TransferDirection
 import com.example.model.TransferStatus
 import com.example.model.UserSettings
 import com.example.model.stringsFor
+import com.example.network.LanPeerDiscovery
 import com.example.network.LocalShareClient
 import com.example.network.LocalShareServer
 import com.example.network.NetworkConnectivityStatus
@@ -34,6 +44,11 @@ import com.example.network.NsdDiscoveryManager
 import com.example.network.TransferBatchCompletion
 import com.example.optimization.DeviceCapabilityDetector
 import com.example.optimization.SmartPerformanceEngine
+import com.example.reliability.DiagnosticCategory
+import com.example.reliability.DiagnosticEvent
+import com.example.reliability.DiagnosticSeverity
+import com.example.reliability.FastShareDiagnostics
+import com.example.service.TransferFeedbackHelper
 import com.example.service.TransferForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,7 +73,13 @@ import kotlinx.coroutines.withContext
 import java.security.SecureRandom
 import java.util.UUID
 
-class FastShareViewModel(application: Application) : AndroidViewModel(application) {
+class FastShareViewModel @JvmOverloads constructor(
+    application: Application,
+    private val connectivityLookup: (Context) -> Pair<String?, NetworkConnectivityStatus> = { ctx ->
+        val ip = NetworkUtils.getLocalIpv4Address()
+        ip to NetworkUtils.getConnectivityStatus(ctx, ip)
+    }
+) : AndroidViewModel(application) {
 
     companion object {
         private const val TAG = "FastShareViewModel"
@@ -81,9 +102,11 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
     private val database = FastShareDatabase.getInstance(appContext)
     private val historyRepository = TransferHistoryRepository(
         dao = database.transferHistoryDao(),
-        sessionDao = database.transferSessionDao()
+        sessionDao = database.transferSessionDao(),
+        savedPeerDao = database.savedPeerDao()
     )
     private val nsdManager = NsdDiscoveryManager(appContext)
+    private val lanDiscovery = LanPeerDiscovery(appContext)
     private val capabilityDetector = DeviceCapabilityDetector(appContext)
     private val performanceEngine = SmartPerformanceEngine(capabilityDetector)
     private val connectivityManager =
@@ -100,6 +123,14 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
+
+    val savedPeers: StateFlow<List<SavedPeerEntity>> = historyRepository.savedPeersFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = emptyList()
+    )
+
+    val diagnosticEvents: StateFlow<List<DiagnosticEvent>> = FastShareDiagnostics.events
 
     private val _isAppReady = MutableStateFlow(false)
     val isAppReady: StateFlow<Boolean> = _isAppReady.asStateFlow()
@@ -120,32 +151,95 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     val nearbyDevices: StateFlow<List<NearbyDevice>> = combine(
         nsdManager.discoveredDevices,
+        lanDiscovery.discoveredDevices,
         _manualDevices
-    ) { nsdList, manualList ->
+    ) { nsdList, lanList, manualList ->
         val manualByIp = manualList.associateBy { it.ipAddress }
-        val mergedNsd = nsdList.map { nsd ->
+        val byIp = linkedMapOf<String, NearbyDevice>()
+        nsdList.forEach { nsd ->
             val matchedManual = manualByIp[nsd.ipAddress]
-            if (matchedManual?.prefilledPin != null) {
+            byIp[nsd.ipAddress] = if (matchedManual?.prefilledPin != null) {
                 nsd.copy(prefilledPin = matchedManual.prefilledPin)
             } else {
                 nsd
             }
         }
-        val nsdIps = mergedNsd.map { it.ipAddress }.toSet()
-        mergedNsd + manualList.filterNot { it.ipAddress in nsdIps }
+        lanList.forEach { lan ->
+            val existing = byIp[lan.ipAddress]
+            val matchedManual = manualByIp[lan.ipAddress]
+            val merged = if (existing == null) {
+                lan
+            } else {
+                // Keep NSD metadata if available, refreshing display name / port from live /info
+                existing.copy(
+                    name = lan.name.ifBlank { existing.name },
+                    tcpPort = lan.tcpPort,
+                    httpPort = lan.httpPort,
+                    turboSupported = lan.turboSupported
+                )
+            }
+            byIp[lan.ipAddress] = if (matchedManual?.prefilledPin != null) {
+                merged.copy(prefilledPin = matchedManual.prefilledPin)
+            } else {
+                merged
+            }
+        }
+        manualList.forEach { manual ->
+            byIp.putIfAbsent(manual.ipAddress, manual)
+        }
+        byIp.values.toList()
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
 
-    val isScanning: StateFlow<Boolean> = nsdManager.isScanning
+    val isScanning: StateFlow<Boolean> = combine(
+        nsdManager.isScanning,
+        lanDiscovery.isScanning
+    ) { nsd, lan -> nsd || lan }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = false
+    )
 
     private val _selectedFiles = MutableStateFlow<List<SelectedFileItem>>(emptyList())
     val selectedFiles: StateFlow<List<SelectedFileItem>> = _selectedFiles.asStateFlow()
 
+    val duplicateFileNames: StateFlow<List<String>> = combine(
+        _selectedFiles,
+        transferHistory
+    ) { files, history ->
+        FileManagerHelper.findDuplicateSelectedFiles(files, history)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = emptyList()
+    )
+
     private val _historyFilter = MutableStateFlow(HistoryFilter.ALL)
     val historyFilter: StateFlow<HistoryFilter> = _historyFilter.asStateFlow()
+
+    private val _historyCategory = MutableStateFlow(FileCategory.ALL)
+    val historyCategory: StateFlow<FileCategory> = _historyCategory.asStateFlow()
+
+    private val _historySortOrder = MutableStateFlow(FileSortOrder.DATE_DESC)
+    val historySortOrder: StateFlow<FileSortOrder> = _historySortOrder.asStateFlow()
+
+    private val _historySearchQuery = MutableStateFlow("")
+    val historySearchQuery: StateFlow<String> = _historySearchQuery.asStateFlow()
+
+    private val _storageStatus = MutableStateFlow(StorageStatus())
+    val storageStatus: StateFlow<StorageStatus> = _storageStatus.asStateFlow()
+
+    private val _resumableSessions = MutableStateFlow<List<TransferSessionEntity>>(emptyList())
+    val resumableSessions: StateFlow<List<TransferSessionEntity>> = _resumableSessions.asStateFlow()
+
+    private val _pausedTransfer = MutableStateFlow<PausedTransferState?>(null)
+    val pausedTransfer: StateFlow<PausedTransferState?> = _pausedTransfer.asStateFlow()
+
+    private val _isRouterIsolationLikely = MutableStateFlow(false)
+    val isRouterIsolationLikely: StateFlow<Boolean> = _isRouterIsolationLikely.asStateFlow()
 
     private val _activeSend = MutableStateFlow<ActiveTransferState?>(null)
 
@@ -154,6 +248,12 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _showManualConnectDialog = MutableStateFlow(false)
     val showManualConnectDialog: StateFlow<Boolean> = _showManualConnectDialog.asStateFlow()
+
+    private val _showTextShareDialog = MutableStateFlow(false)
+    val showTextShareDialog: StateFlow<Boolean> = _showTextShareDialog.asStateFlow()
+
+    private val _receivedTextMessage = MutableStateFlow<ReceivedTextMessage?>(null)
+    val receivedTextMessage: StateFlow<ReceivedTextMessage?> = _receivedTextMessage.asStateFlow()
 
     private val _pinPromptDevice = MutableStateFlow<NearbyDevice?>(null)
     val pinPromptDevice: StateFlow<NearbyDevice?> = _pinPromptDevice.asStateFlow()
@@ -196,6 +296,9 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
     @Volatile
     private var wasNetworkReady: Boolean = false
 
+    @Volatile
+    private var connectivityPromptDismissed: Boolean = false
+
     private var networkCallbackRegistered = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -222,6 +325,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         isTurboMode = { settings.value.turboMode },
         getSaveFolderUri = { settings.value.saveFolderUri },
         getSharedFiles = { _selectedFiles.value },
+        isTrustedSender = { senderName, _ -> isDeviceTrusted(senderName) },
         onSessionUpdated = { session ->
             viewModelScope.launch(Dispatchers.IO) {
                 historyRepository.saveTransferSession(session)
@@ -238,9 +342,23 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
             }
         },
         onBatchTransferCompleted = { completion ->
-            if (completion.entity.status == TransferStatus.DONE.name) {
+            if (completion.entity.status == TransferStatus.DONE.name && !completion.isTextShare) {
                 handleReceivedBatchCompletion(completion)
             }
+        },
+        onTextMessageReceived = { message ->
+            _receivedTextMessage.value = message
+            val isGujarati = settings.value.language == AppLanguage.GUJARATI
+            TransferForegroundService.showTextNotification(
+                context = appContext,
+                senderName = message.senderName,
+                textPreview = message.text,
+                isGujarati = isGujarati
+            )
+            TransferFeedbackHelper.playTransferCompleteAlert(
+                context = appContext,
+                enabled = settings.value.feedbackAlertsEnabled
+            )
         },
         onTransferCompleted = { entity ->
             viewModelScope.launch(Dispatchers.IO) {
@@ -274,6 +392,21 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         registerNetworkObserver()
         TransferForegroundService.setCancelCallback { cancelActiveTransfer() }
 
+        // Alert gently with vibration/chime whenever a manual incoming transfer request arrives
+        viewModelScope.launch {
+            var lastRequestId: String? = null
+            pendingIncomingRequest.collect { req ->
+                val newId = req?.requestId
+                if (newId != null && newId != lastRequestId) {
+                    TransferFeedbackHelper.playIncomingRequestAlert(
+                        context = appContext,
+                        enabled = settings.value.feedbackAlertsEnabled
+                    )
+                }
+                lastRequestId = newId
+            }
+        }
+
         // Keep Foreground Service & WakeLock strictly synchronized with active transfer state
         viewModelScope.launch {
             var lastServiceUpdateMs = 0L
@@ -286,7 +419,8 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                     ) {
                         lastServiceUpdateMs = now
                         serviceActive = true
-                        TransferForegroundService.startOrUpdate(appContext, state)
+                        val isGujarati = settings.value.language == AppLanguage.GUJARATI
+                        TransferForegroundService.startOrUpdate(appContext, state, isGujarati = isGujarati)
                     }
                 } else if (serviceActive) {
                     serviceActive = false
@@ -295,15 +429,20 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        // Automatically stop NSD device scanning once a device is discovered or a transfer starts
+        // Automatically pause active NSD/LAN sweeps once a peer is found or a transfer starts
         viewModelScope.launch {
-            combine(nsdManager.discoveredDevices, activeTransfer) { nsdDevices, transfer ->
-                nsdDevices.size to (transfer != null)
+            combine(
+                nsdManager.discoveredDevices,
+                lanDiscovery.discoveredDevices,
+                activeTransfer
+            ) { nsdDevices, lanDevices, transfer ->
+                (nsdDevices.size + lanDevices.size) to (transfer != null)
             }
                 .distinctUntilChanged()
-                .collect { (nsdCount, isTransferring) ->
-                    if ((nsdCount > 0 || isTransferring) && isScanning.value) {
+                .collect { (peerCount, isTransferring) ->
+                    if ((peerCount > 0 || isTransferring) && isScanning.value) {
                         nsdManager.stopDiscovery()
+                        lanDiscovery.stop()
                     }
                 }
         }
@@ -315,18 +454,60 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                 historyRepository.cleanupStaleSessions(
                     System.currentTimeMillis() - SESSION_STALE_RETENTION_MS
                 )
+                FileManagerHelper.cleanupStalePartialsOnStartup(appContext)
+                _resumableSessions.value = historyRepository.getResumableSessions()
+                _storageStatus.value = FileManagerHelper.getStorageStatus(appContext)
+
                 val initialSettings = runCatching { settingsRepository.settingsFlow.first() }
                     .getOrElse { settings.value }
-                val ip = NetworkUtils.getLocalIpv4Address()
-                val status = NetworkUtils.getConnectivityStatus(appContext, ip)
+                val (ip, status) = connectivityLookup(appContext)
                 _localIp.value = ip
                 _connectivityStatus.value = status
                 lastKnownIp = ip
                 wasNetworkReady = status.isReadyForSharing
+                if (!status.isReadyForSharing && !connectivityPromptDismissed) {
+                    _showConnectivityPrompt.value = true
+                }
                 startReceivingServer(initialSettings)
                 nsdManager.startDiscovery()
+                if (status.isReadyForSharing) {
+                    launch {
+                        lanDiscovery.scanIfNeeded(forceFullScan = true)
+                        _isRouterIsolationLikely.value = lanDiscovery.isLikelyRouterIsolation()
+                    }
+                }
+                FastShareDiagnostics.record(
+                    DiagnosticCategory.RECOVERY,
+                    DiagnosticSeverity.INFO,
+                    "APP_READY",
+                    "Startup ready (wifi=${status.isWifiConnected}, hotspot=${status.isHotspotActive}, resumable=${_resumableSessions.value.size})"
+                )
             } finally {
                 _isAppReady.value = true
+            }
+        }
+
+        // Persist discovered peers into saved device history for fast reconnection (Module B3)
+        viewModelScope.launch(Dispatchers.IO) {
+            nearbyDevices.collect { devices ->
+                val trustedSet = settings.value.trustedDevices
+                devices.forEach { dev ->
+                    if (dev.name.isNotBlank() && NetworkUtils.isValidIpv4(dev.ipAddress)) {
+                        historyRepository.recordSavedPeer(
+                            SavedPeerEntity(
+                                ipAddress = dev.ipAddress,
+                                deviceName = dev.name,
+                                deviceModel = dev.deviceModel,
+                                tcpPort = dev.tcpPort,
+                                httpPort = dev.httpPort,
+                                protocolLabel = dev.protocolLabel,
+                                isTrusted = trustedSet.any { it.equals(dev.name, ignoreCase = true) },
+                                lastSeenAt = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+                _isRouterIsolationLikely.value = if (devices.isNotEmpty()) false else lanDiscovery.isLikelyRouterIsolation()
             }
         }
 
@@ -388,6 +569,11 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
             activeTransfer.value == null
         ) {
             nsdManager.startDiscovery()
+            if (_connectivityStatus.value.isReadyForSharing) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    lanDiscovery.scanIfNeeded(forceFullScan = false)
+                }
+            }
         }
     }
 
@@ -407,15 +593,20 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openConnectivityPromptIfNeeded() {
         viewModelScope.launch(Dispatchers.IO) {
-            val ip = NetworkUtils.getLocalIpv4Address()
-            val status = NetworkUtils.getConnectivityStatus(appContext, ip)
+            val (ip, status) = connectivityLookup(appContext)
             _localIp.value = ip
             _connectivityStatus.value = status
-            _showConnectivityPrompt.value = !status.isReadyForSharing
+            if (!status.isReadyForSharing) {
+                connectivityPromptDismissed = false
+                _showConnectivityPrompt.value = true
+            } else {
+                _showConnectivityPrompt.value = false
+            }
         }
     }
 
     fun dismissConnectivityPrompt() {
+        connectivityPromptDismissed = true
         _showConnectivityPrompt.value = false
     }
 
@@ -489,8 +680,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
     fun refreshNetworkState(handleReconnect: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             networkRecoveryMutex.withLock {
-                val ip = NetworkUtils.getLocalIpv4Address()
-                val status = NetworkUtils.getConnectivityStatus(appContext, ip)
+                val (ip, status) = connectivityLookup(appContext)
                 val prevReady = wasNetworkReady
                 val prevIp = lastKnownIp
                 val nowReady = status.isReadyForSharing
@@ -501,13 +691,22 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                 wasNetworkReady = nowReady
 
                 if (nowReady) {
+                    connectivityPromptDismissed = false
                     _showConnectivityPrompt.value = false
+                } else {
+                    if (prevReady) {
+                        connectivityPromptDismissed = false
+                    }
+                    if (!connectivityPromptDismissed) {
+                        _showConnectivityPrompt.value = true
+                    }
                 }
 
                 if (handleReconnect) {
                     val networkRecovered = !prevReady && nowReady
                     val ipChanged = nowReady && !ip.isNullOrBlank() && !prevIp.isNullOrBlank() && ip != prevIp
-                    if (networkRecovered || ipChanged) {
+                    val ipNewlyAssigned = nowReady && !ip.isNullOrBlank() && prevIp.isNullOrBlank()
+                    if (networkRecovered || ipChanged || ipNewlyAssigned) {
                         Log.d(TAG, "Network restored/changed; restarting discovery and verifying server")
                         val currentSettings = settings.value
                         if (userWantsReceiving) {
@@ -526,7 +725,21 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                         if (nearbyDevices.value.isEmpty() && activeTransfer.value == null) {
                             nsdManager.restartDiscovery()
+                            lanDiscovery.scanNow(forceFullScan = true)
                         }
+                    } else if (nowReady && activeTransfer.value == null) {
+                        if (nearbyDevices.value.isEmpty()) {
+                            if (!nsdManager.isScanning.value) {
+                                nsdManager.startDiscovery()
+                            }
+                            lanDiscovery.scanIfNeeded(forceFullScan = false)
+                        } else {
+                            lanDiscovery.refreshKnownPeers(
+                                extraCandidateIps = nsdManager.discoveredDevices.value.map { it.ipAddress }
+                            )
+                        }
+                    } else if (!nowReady) {
+                        lanDiscovery.clear()
                     }
                 }
 
@@ -545,6 +758,9 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         nsdManager.restartDiscovery()
+        viewModelScope.launch(Dispatchers.IO) {
+            lanDiscovery.scanNow(forceFullScan = true)
+        }
     }
 
     fun onFilesPicked(uris: List<Uri>) {
@@ -555,6 +771,23 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
             }
             val existingUris = _selectedFiles.value.map { it.uri }.toSet()
             _selectedFiles.value = _selectedFiles.value + resolved.filterNot { it.uri in existingUris }
+        }
+    }
+
+    fun onFolderPickedForSending(treeUri: Uri) {
+        viewModelScope.launch {
+            val strings = stringsFor(settings.value.language)
+            val resolved = withContext(Dispatchers.IO) {
+                NetworkUtils.resolveFolderFiles(appContext, treeUri)
+            }
+            if (resolved.isEmpty()) {
+                _snackbarMessage.value = strings.folderEmptyNotice
+                return@launch
+            }
+            val existingUris = _selectedFiles.value.map { it.uri }.toSet()
+            val added = resolved.filterNot { it.uri in existingUris }
+            _selectedFiles.value = _selectedFiles.value + added
+            _snackbarMessage.value = "${strings.folderFilesAddedPrefix} ${added.size}"
         }
     }
 
@@ -604,6 +837,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         )
         _manualDevices.value = _manualDevices.value.filterNot { it.ipAddress == cleanIp } + manualDevice
         nsdManager.stopDiscovery()
+        lanDiscovery.stop()
         _showManualConnectDialog.value = false
 
         if (_selectedFiles.value.isNotEmpty()) {
@@ -629,14 +863,20 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         _pinPromptDevice.value = null
     }
 
-    fun sendSelectedFilesToDevice(device: NearbyDevice, pin: String) {
+    fun sendSelectedFilesToDevice(
+        device: NearbyDevice,
+        pin: String,
+        overrideFiles: List<SelectedFileItem>? = null
+    ) {
         _pinPromptDevice.value = null
-        val files = _selectedFiles.value.toList()
+        val isCustomBatch = overrideFiles != null
+        val files = overrideFiles ?: _selectedFiles.value.toList()
         val strings = stringsFor(settings.value.language)
         if (files.isEmpty()) {
             _snackbarMessage.value = strings.pickFileFirst
             return
         }
+        _pausedTransfer.value = null
 
         val requestSignature = buildTransferSignature(device, files)
         // Duplicate transfer prevention: ignore duplicate send request while identical transfer is active
@@ -715,7 +955,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                                         peerName = device.name,
                                         peerIp = device.ipAddress,
                                         protocol = if (settings.value.turboMode) "TCP Turbo" else "TCP",
-                                        localFilePath = null,
+                                        localFilePath = file.uri.toString(),
                                         mimeType = file.mimeType,
                                         transferKey = transferKey
                                     )
@@ -725,7 +965,9 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                                 CompletedTransferFile(
                                     fileName = file.displayName,
                                     sizeBytes = finalSize,
-                                    status = result.status
+                                    status = result.status,
+                                    sourceUri = file.uri.toString(),
+                                    mimeType = file.mimeType
                                 )
                             )
                             if (result.status == TransferStatus.DONE) {
@@ -734,7 +976,29 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                                     speedSamples.add(result.speedBytesPerSec)
                                 }
                                 // Drain completed file from queue immediately so user sees 1-by-1 progress
-                                _selectedFiles.value = _selectedFiles.value.filterNot { it.uri == file.uri }
+                                if (!isCustomBatch) {
+                                    _selectedFiles.value = _selectedFiles.value.filterNot { it.uri == file.uri }
+                                }
+                            } else if (result.status == TransferStatus.PAUSED) {
+                                allDone = false
+                                _pausedTransfer.value = PausedTransferState(
+                                    device = device,
+                                    remainingFiles = files.drop(index),
+                                    currentFileName = file.displayName,
+                                    transferredBytes = result.bytesTransferred,
+                                    totalBytes = file.sizeBytes,
+                                    pin = pin,
+                                    completedCount = index,
+                                    totalFiles = batchTotal
+                                )
+                                _snackbarMessage.value = "${strings.pausedTransferTitle}: ${file.displayName}"
+                                FastShareDiagnostics.record(
+                                    DiagnosticCategory.TRANSFER,
+                                    DiagnosticSeverity.INFO,
+                                    "SEND_PAUSED",
+                                    "Paused ${file.displayName} at ${result.bytesTransferred}/${file.sizeBytes} bytes"
+                                )
+                                break
                             } else {
                                 allDone = false
                                 val isSingleFileReadError = result.errorReason == "Cannot read selected file" ||
@@ -770,15 +1034,18 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                             } else {
                                 0L
                             }
-                            _transferCompleteSummary.value = TransferCompleteSummary(
+                            val summary = TransferCompleteSummary(
                                 direction = TransferDirection.SENT,
                                 peerName = device.name,
                                 files = batchResults.toList(),
                                 totalBytes = totalSentBytes,
-                                averageSpeedBytesPerSec = avgSpeed
+                                averageSpeedBytesPerSec = avgSpeed,
+                                peerIp = device.ipAddress,
+                                targetDevice = device
                             )
+                            publishTransferCompletionAlerts(summary)
                         }
-                        if (allDone) {
+                        if (allDone && !isCustomBatch) {
                             _selectedFiles.value = emptyList()
                         }
                     } finally {
@@ -789,13 +1056,226 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
                         if (activeSendSignature == requestSignature) {
                             activeSendSignature = null
                         }
+                        refreshStorageStatus()
                     }
                 }
             }
         }
     }
 
+    fun isDeviceTrusted(deviceName: String): Boolean {
+        val clean = deviceName.trim()
+        if (clean.isEmpty()) return false
+        return settings.value.trustedDevices.any { it.equals(clean, ignoreCase = true) }
+    }
+
+    fun toggleTrustedDevice(deviceName: String) {
+        val clean = deviceName.trim()
+        if (clean.isEmpty()) return
+        val currentlyTrusted = isDeviceTrusted(clean)
+        viewModelScope.launch {
+            settingsRepository.setTrustedDevice(clean, trusted = !currentlyTrusted)
+            historyRepository.setSavedPeerTrusted(clean, trusted = !currentlyTrusted)
+            val strings = stringsFor(settings.value.language)
+            _snackbarMessage.value = if (!currentlyTrusted) {
+                strings.trustedDeviceAddedNotice
+            } else {
+                strings.trustedDeviceRemovedNotice
+            }
+        }
+    }
+
+    fun removeTrustedDevice(deviceName: String) {
+        viewModelScope.launch {
+            settingsRepository.setTrustedDevice(deviceName, trusted = false)
+            historyRepository.setSavedPeerTrusted(deviceName, trusted = false)
+            val strings = stringsFor(settings.value.language)
+            _snackbarMessage.value = strings.trustedDeviceRemovedNotice
+        }
+    }
+
+    fun removeSavedPeer(ipAddress: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            historyRepository.removeSavedPeer(ipAddress)
+        }
+    }
+
+    fun clearDiagnostics() {
+        FastShareDiagnostics.clear()
+    }
+
+    fun openTextShareDialog() {
+        if (!_connectivityStatus.value.isReadyForSharing) {
+            openConnectivityPromptIfNeeded()
+            return
+        }
+        _showTextShareDialog.value = true
+    }
+
+    fun closeTextShareDialog() {
+        _showTextShareDialog.value = false
+    }
+
+    fun dismissReceivedTextMessage() {
+        _receivedTextMessage.value = null
+    }
+
+    fun sendQuickText(text: String, device: NearbyDevice) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        _showTextShareDialog.value = false
+        viewModelScope.launch {
+            val strings = stringsFor(settings.value.language)
+            val myName = settings.value.deviceName.ifBlank { settingsRepository.getDefaultDeviceName() }
+            val result = shareClient.sendText(
+                text = clean,
+                targetIp = device.ipAddress,
+                targetPort = device.tcpPort,
+                targetName = device.name,
+                pin = device.prefilledPin.orEmpty(),
+                senderName = myName
+            )
+            if (result.status == TransferStatus.DONE) {
+                withContext(Dispatchers.IO) {
+                    historyRepository.recordTransfer(
+                        TransferHistoryEntity(
+                            fileName = clean.lineSequence().firstOrNull().orEmpty().take(48).ifBlank { "SharedText.txt" },
+                            sizeBytes = result.bytesTransferred,
+                            speedBytesPerSec = result.speedBytesPerSec,
+                            direction = TransferDirection.SENT.name,
+                            status = TransferStatus.DONE.name,
+                            peerName = device.name,
+                            peerIp = device.ipAddress,
+                            protocol = "Text",
+                            localFilePath = null,
+                            mimeType = "text/plain",
+                            transferKey = "text:${System.currentTimeMillis()}"
+                        )
+                    )
+                }
+                _snackbarMessage.value = "${strings.textSentNotice} • ${device.name}"
+                TransferFeedbackHelper.playTransferCompleteAlert(
+                    context = appContext,
+                    enabled = settings.value.feedbackAlertsEnabled
+                )
+            } else {
+                _snackbarMessage.value = "${strings.transferFailed}: ${result.errorReason ?: device.name}"
+            }
+        }
+    }
+
+    fun retryFailedFilesFromSummary(summary: TransferCompleteSummary) {
+        _transferCompleteSummary.value = null
+        val failedUris = summary.files
+            .filter { it.status != TransferStatus.DONE && !it.sourceUri.isNullOrBlank() }
+            .mapNotNull { it.sourceUri }
+        if (failedUris.isEmpty()) return
+
+        val peerIp = summary.targetDevice?.ipAddress ?: summary.peerIp
+        val targetDevice = summary.targetDevice
+            ?: nearbyDevices.value.firstOrNull { peerIp != null && it.ipAddress == peerIp }
+            ?: peerIp?.let { ip ->
+                NearbyDevice(
+                    id = "retry-$ip",
+                    name = summary.peerName,
+                    ipAddress = ip,
+                    tcpPort = LocalShareServer.PREFERRED_TCP_PORT,
+                    protocolLabel = "TCP"
+                )
+            }
+        if (targetDevice == null) {
+            val strings = stringsFor(settings.value.language)
+            _snackbarMessage.value = strings.selectDeviceFirstNotice
+            return
+        }
+
+        viewModelScope.launch {
+            val strings = stringsFor(settings.value.language)
+            val resolved = withContext(Dispatchers.IO) {
+                failedUris.mapNotNull { raw ->
+                    runCatching { Uri.parse(raw) }.getOrNull()?.let { NetworkUtils.resolveSelectedFile(appContext, it) }
+                }
+            }
+            if (resolved.isEmpty()) {
+                _snackbarMessage.value = strings.fileNoLongerAccessible
+                return@launch
+            }
+            selectTab(ShareTab.SEND)
+            sendSelectedFilesToDevice(
+                device = targetDevice,
+                pin = targetDevice.prefilledPin.orEmpty(),
+                overrideFiles = resolved
+            )
+        }
+    }
+
+    fun retryHistoryEntry(entry: TransferHistoryEntity) {
+        val strings = stringsFor(settings.value.language)
+        if (!_connectivityStatus.value.isReadyForSharing) {
+            openConnectivityPromptIfNeeded()
+            return
+        }
+        val rawUri = entry.localFilePath
+        if (rawUri.isNullOrBlank()) {
+            _snackbarMessage.value = strings.fileNoLongerAccessible
+            return
+        }
+        val targetDevice = nearbyDevices.value.firstOrNull { it.ipAddress == entry.peerIp }
+            ?: if (NetworkUtils.isValidIpv4(entry.peerIp)) {
+                NearbyDevice(
+                    id = "retry-${entry.peerIp}",
+                    name = entry.peerName.ifBlank { entry.peerIp },
+                    ipAddress = entry.peerIp,
+                    tcpPort = LocalShareServer.PREFERRED_TCP_PORT,
+                    protocolLabel = "TCP"
+                )
+            } else {
+                nearbyDevices.value.firstOrNull { it.name.equals(entry.peerName, ignoreCase = true) }
+            }
+
+        if (targetDevice == null) {
+            _snackbarMessage.value = strings.selectDeviceFirstNotice
+            return
+        }
+
+        viewModelScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                runCatching { Uri.parse(rawUri) }.getOrNull()
+                    ?.let { NetworkUtils.resolveSelectedFile(appContext, it) }
+            }
+            if (resolved == null) {
+                _snackbarMessage.value = strings.fileNoLongerAccessible
+                return@launch
+            }
+            selectTab(ShareTab.SEND)
+            sendSelectedFilesToDevice(
+                device = targetDevice,
+                pin = targetDevice.prefilledPin.orEmpty(),
+                overrideFiles = listOf(resolved)
+            )
+        }
+    }
+
+    fun pauseActiveTransfer() {
+        shareClient.pauseActiveSend()
+    }
+
+    fun resumePausedTransfer() {
+        val paused = _pausedTransfer.value ?: return
+        _pausedTransfer.value = null
+        sendSelectedFilesToDevice(
+            device = paused.device,
+            pin = paused.pin,
+            overrideFiles = paused.remainingFiles
+        )
+    }
+
+    fun discardPausedTransfer() {
+        _pausedTransfer.value = null
+    }
+
     fun cancelActiveTransfer() {
+        _pausedTransfer.value = null
         shareClient.cancelActiveSend()
         sendJob?.cancel()
         activeSendSignature = null
@@ -804,12 +1284,89 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         TransferForegroundService.stop(appContext)
     }
 
-    fun respondToIncomingRequest(requestId: String, accept: Boolean) {
+    fun respondToIncomingRequest(requestId: String, accept: Boolean, trustDevice: Boolean = false) {
+        val currentRequest = pendingIncomingRequest.value
+        if (accept && trustDevice && currentRequest != null) {
+            val senderName = currentRequest.senderName.trim()
+            if (senderName.isNotBlank()) {
+                viewModelScope.launch {
+                    settingsRepository.setTrustedDevice(senderName, trusted = true)
+                    historyRepository.setSavedPeerTrusted(senderName, trusted = true)
+                }
+            }
+        }
         shareServer.respondToRequest(requestId, accept)
     }
 
     fun setHistoryFilter(filter: HistoryFilter) {
         _historyFilter.value = filter
+    }
+
+    fun setHistoryCategory(category: FileCategory) {
+        _historyCategory.value = category
+    }
+
+    fun setHistorySortOrder(order: FileSortOrder) {
+        _historySortOrder.value = order
+    }
+
+    fun setHistorySearchQuery(query: String) {
+        _historySearchQuery.value = query.take(80)
+    }
+
+    fun refreshStorageStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _storageStatus.value = FileManagerHelper.getStorageStatus(appContext)
+        }
+    }
+
+    fun cleanupAppTempFiles() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeIds = _resumableSessions.value.map { it.transferId }.toSet()
+            FileManagerHelper.cleanupAppTempFiles(
+                context = appContext,
+                activeTransferIds = if (activeTransfer.value != null) activeIds else emptySet(),
+                retentionMs = 0L
+            )
+            _resumableSessions.value = historyRepository.getResumableSessions()
+            _storageStatus.value = FileManagerHelper.getStorageStatus(appContext)
+            val strings = stringsFor(settings.value.language)
+            _snackbarMessage.value = strings.tempCleanedNotice
+        }
+    }
+
+    fun shareHistoryFile(entry: TransferHistoryEntity) {
+        val strings = stringsFor(settings.value.language)
+        if (!FileManagerHelper.shareEntry(appContext, entry)) {
+            _snackbarMessage.value = strings.fileMissingNotice
+        }
+    }
+
+    fun renameHistoryFile(entry: TransferHistoryEntity, newName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val strings = stringsFor(settings.value.language)
+            val result = FileManagerHelper.renameEntryFile(appContext, entry, newName)
+            if (result.success) {
+                historyRepository.updateFileInfo(entry.id, result.newName, result.newPath)
+                _snackbarMessage.value = "${strings.renameSuccessNotice}: ${result.newName}"
+            } else {
+                _snackbarMessage.value = result.errorReason ?: strings.renameFailedNotice
+            }
+        }
+    }
+
+    fun deleteHistoryLocalFile(entry: TransferHistoryEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val strings = stringsFor(settings.value.language)
+            val deleted = FileManagerHelper.deleteEntryFile(appContext, entry)
+            if (deleted) {
+                historyRepository.deleteEntry(entry.id)
+                _storageStatus.value = FileManagerHelper.getStorageStatus(appContext)
+                _snackbarMessage.value = strings.deleteFileSuccessNotice
+            } else {
+                _snackbarMessage.value = strings.deleteFileFailedNotice
+            }
+        }
     }
 
     fun deleteHistoryItem(id: Long) {
@@ -844,6 +1401,11 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun handleReceivedBatchCompletion(completion: TransferBatchCompletion) {
         val entity = completion.entity
+        val direction = if (entity.direction == TransferDirection.SENT.name) {
+            TransferDirection.SENT
+        } else {
+            TransferDirection.RECEIVED
+        }
         val completedFile = CompletedTransferFile(
             fileName = entity.fileName,
             sizeBytes = entity.sizeBytes,
@@ -852,12 +1414,14 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         )
 
         if (completion.batchId.isBlank() || completion.batchTotal <= 1) {
-            _transferCompleteSummary.value = TransferCompleteSummary(
-                direction = TransferDirection.RECEIVED,
-                peerName = entity.peerName,
-                files = listOf(completedFile),
-                totalBytes = entity.sizeBytes,
-                averageSpeedBytesPerSec = entity.speedBytesPerSec
+            publishTransferCompletionAlerts(
+                TransferCompleteSummary(
+                    direction = direction,
+                    peerName = entity.peerName,
+                    files = listOf(completedFile),
+                    totalBytes = entity.sizeBytes,
+                    averageSpeedBytesPerSec = entity.speedBytesPerSec
+                )
             )
             return
         }
@@ -902,12 +1466,35 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         } else {
             0L
         }
-        _transferCompleteSummary.value = TransferCompleteSummary(
-            direction = TransferDirection.RECEIVED,
-            peerName = acc.peerName,
-            files = acc.files.toList(),
-            totalBytes = totalBytes,
-            averageSpeedBytesPerSec = avgSpeed
+        publishTransferCompletionAlerts(
+            TransferCompleteSummary(
+                direction = TransferDirection.RECEIVED,
+                peerName = acc.peerName,
+                files = acc.files.toList(),
+                totalBytes = totalBytes,
+                averageSpeedBytesPerSec = avgSpeed
+            )
+        )
+    }
+
+    private fun publishTransferCompletionAlerts(summary: TransferCompleteSummary) {
+        _transferCompleteSummary.value = summary
+        val isGujarati = settings.value.language == AppLanguage.GUJARATI
+        val strings = stringsFor(settings.value.language)
+        val count = summary.succeededCount
+        val countLabel = when (summary.direction) {
+            TransferDirection.SENT -> if (count == 1) strings.fileSentSummaryLabel else strings.filesSentSummaryLabel
+            TransferDirection.RECEIVED -> if (count == 1) strings.fileReceivedSummaryLabel else strings.filesReceivedSummaryLabel
+        }
+        _snackbarMessage.value = "${strings.transferCompleteTitle}: $count $countLabel"
+        TransferForegroundService.showCompletedNotification(
+            context = appContext,
+            summary = summary,
+            isGujarati = isGujarati
+        )
+        TransferFeedbackHelper.playTransferCompleteAlert(
+            context = appContext,
+            enabled = settings.value.feedbackAlertsEnabled
         )
     }
 
@@ -933,6 +1520,7 @@ class FastShareViewModel(application: Application) : AndroidViewModel(applicatio
         }
         cancelActiveTransfer()
         shareServer.stop()
+        lanDiscovery.clear()
         nsdManager.release()
     }
 

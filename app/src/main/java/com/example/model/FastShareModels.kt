@@ -28,7 +28,8 @@ enum class TransferDirection {
 enum class TransferStatus {
     DONE,
     FAILED,
-    CANCELLED
+    CANCELLED,
+    PAUSED
 }
 
 enum class HistoryFilter {
@@ -45,7 +46,9 @@ data class UserSettings(
     val autoAccept: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val saveFolderUri: String? = null,
-    val saveFolderDisplayPath: String? = null
+    val saveFolderDisplayPath: String? = null,
+    val trustedDevices: Set<String> = emptySet(),
+    val feedbackAlertsEnabled: Boolean = true
 )
 
 data class NearbyDevice(
@@ -56,7 +59,8 @@ data class NearbyDevice(
     val httpPort: Int = 8080,
     val protocolLabel: String = "NSD",
     val turboSupported: Boolean = true,
-    val prefilledPin: String? = null
+    val prefilledPin: String? = null,
+    val deviceModel: String = ""
 )
 
 data class SelectedFileItem(
@@ -89,7 +93,8 @@ data class ActiveTransferState(
     val integrityLabel: String = "SHA-256",
     val isResuming: Boolean = false,
     val currentFileIndex: Int = 1,
-    val totalFiles: Int = 1
+    val totalFiles: Int = 1,
+    val canPause: Boolean = false
 ) {
     val progress: Float
         get() = if (totalBytes > 0L) (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
@@ -103,11 +108,31 @@ data class ActiveTransferState(
         }
 }
 
+data class PausedTransferState(
+    val device: NearbyDevice,
+    val remainingFiles: List<SelectedFileItem>,
+    val currentFileName: String,
+    val transferredBytes: Long,
+    val totalBytes: Long,
+    val pin: String,
+    val completedCount: Int,
+    val totalFiles: Int
+)
+
+data class ReceivedTextMessage(
+    val senderName: String,
+    val senderIp: String,
+    val text: String,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
 data class CompletedTransferFile(
     val fileName: String,
     val sizeBytes: Long,
     val status: TransferStatus,
-    val localFilePath: String? = null
+    val localFilePath: String? = null,
+    val sourceUri: String? = null,
+    val mimeType: String = "application/octet-stream"
 )
 
 data class TransferCompleteSummary(
@@ -115,7 +140,9 @@ data class TransferCompleteSummary(
     val peerName: String,
     val files: List<CompletedTransferFile>,
     val totalBytes: Long,
-    val averageSpeedBytesPerSec: Long = 0L
+    val averageSpeedBytesPerSec: Long = 0L,
+    val peerIp: String? = null,
+    val targetDevice: NearbyDevice? = null
 ) {
     val succeededCount: Int
         get() = files.count { it.status == TransferStatus.DONE }
