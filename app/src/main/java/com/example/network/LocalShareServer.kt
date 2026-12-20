@@ -16,6 +16,7 @@ import com.example.optimization.SmartPerformanceEngine
 import com.example.reliability.DiagnosticCategory
 import com.example.reliability.DiagnosticSeverity
 import com.example.reliability.FastShareDiagnostics
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +54,8 @@ data class TransferBatchCompletion(
     val batchId: String = "",
     val batchIndex: Int = 1,
     val batchTotal: Int = 1,
-    val isTextShare: Boolean = false
+    val isTextShare: Boolean = false,
+    val isWebDownload: Boolean = false
 )
 
 class LocalShareServer(
@@ -69,7 +71,9 @@ class LocalShareServer(
     private val getMaxTransferBytes: () -> Long = { UNLIMITED_TRANSFER_BYTES },
     private val isTrustedSender: (senderName: String, senderIp: String) -> Boolean = { _, _ -> false },
     val authManager: WebAuthManager = WebAuthManager(),
+    private val getResumableSessionIds: () -> Set<String> = { emptySet() },
     private val onSessionUpdated: ((TransferSessionEntity) -> Unit)? = null,
+    private val onSessionProgressUpdated: ((transferId: String, bytesTransferred: Long, updatedAt: Long) -> Unit)? = null,
     private val onSessionRemoved: ((String) -> Unit)? = null,
     private val onTransferPathUpdated: ((transferKey: String, localFilePath: String) -> Unit)? = null,
     private val onBatchTransferCompleted: ((TransferBatchCompletion) -> Unit)? = null,
@@ -87,8 +91,9 @@ class LocalShareServer(
         private const val APPROVAL_TIMEOUT_MS = 60_000L
         private const val BATCH_APPROVAL_TTL_MS = 10 * 60_000L
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
-        private const val PARTIAL_RETENTION_MS = 15 * 60 * 1000L
-        private const val CHECKPOINT_INTERVAL_BYTES = 4L * 1024L * 1024L
+        private const val PARTIAL_RETENTION_MS = 24L * 60L * 60L * 1000L
+        private const val CHECKPOINT_INTERVAL_BYTES = 16L * 1024L * 1024L
+        private const val FULL_META_CHECKPOINT_INTERVAL_BYTES = 64L * 1024L * 1024L
         private const val MAX_JSON_BODY_BYTES = 2048
         private const val MAX_HTTP_HEADERS = 64
         private const val MAX_REQUEST_LINE_BYTES = 4096
@@ -111,6 +116,7 @@ class LocalShareServer(
     )
 
     private val lifecycleLock = Any()
+    private val activeUploadLock = Any()
     private var tcpServerSocket: ServerSocket? = null
     private var httpServerSocket: ServerSocket? = null
     private var tcpJob: Job? = null
@@ -118,6 +124,15 @@ class LocalShareServer(
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val activePartialIds = ConcurrentHashMap.newKeySet<String>()
     private val activeWebSendCount = AtomicInteger(0)
+
+    @Volatile
+    private var activeUploadSocket: Socket? = null
+
+    @Volatile
+    private var activeUploadRemoteIp: String? = null
+
+    @Volatile
+    private var activeUploadTransferId: String? = null
 
     private val pendingApprovals = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val approvedBatches = ConcurrentHashMap<String, Long>()
@@ -242,6 +257,17 @@ class LocalShareServer(
 
     fun cancelActiveTransfer() {
         approvedBatches.clear()
+        val staleUpload = synchronized(activeUploadLock) {
+            val s = activeUploadSocket
+            activeUploadSocket = null
+            activeUploadRemoteIp = null
+            activeUploadTransferId = null
+            s
+        }
+        try {
+            staleUpload?.close()
+        } catch (_: Exception) {
+        }
         activeSockets.toList().forEach { sock ->
             try {
                 sock.close()
@@ -256,23 +282,27 @@ class LocalShareServer(
 
     private fun cleanupStalePartials() {
         val partialDir = File(context.filesDir, "ReceivedFiles/.partial")
+        val protectedIds = activePartialIds.toSet() + runCatching { getResumableSessionIds() }.getOrDefault(emptySet())
         PartialTransferMetadata.cleanupAbandonedPartials(
             partialDir = partialDir,
             retentionMs = PARTIAL_RETENTION_MS,
-            activeIds = activePartialIds.toSet()
+            activeIds = protectedIds
         )
     }
 
     private fun bindSocket(preferredPort: Int): ServerSocket? {
+        val desiredRecvBuf = performanceEngine.currentPlan().socketBufferBytes.coerceIn(128 * 1024, 1024 * 1024)
         return try {
             ServerSocket().apply {
                 reuseAddress = true
+                runCatching { receiveBufferSize = desiredRecvBuf }
                 bind(InetSocketAddress(preferredPort))
             }
         } catch (_: Exception) {
             try {
                 ServerSocket().apply {
                     reuseAddress = true
+                    runCatching { receiveBufferSize = desiredRecvBuf }
                     bind(InetSocketAddress(0))
                 }
             } catch (e: Exception) {
@@ -343,22 +373,25 @@ class LocalShareServer(
         var partialFile: File? = null
         var metaFile: File? = null
         var safeId = ""
+        var senderDeviceId = ""
         var receivedBytes = 0L
         var keepPartialForResume = false
         var transferStartMs = System.currentTimeMillis()
         var succeeded = false
         var pendingExport: PendingExportTask? = null
 
-        val adapter = performanceEngine.createTransferSessionAdapter()
-        val initialPlan = adapter.activePlan
-        activeSockets.add(socket)
-
         try {
+            val adapter = performanceEngine.createTransferSessionAdapter()
+            val initialPlan = adapter.activePlan
+            activeSockets.add(socket)
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
             socket.tcpNoDelay = true
             socket.receiveBufferSize = initialPlan.socketBufferBytes
 
-            val input = BufferedInputStream(socket.getInputStream(), initialPlan.socketBufferBytes)
+            val input = BufferedInputStream(
+                socket.getInputStream(),
+                initialPlan.socketBufferBytes.coerceAtMost(512 * 1024)
+            )
             val output = BufferedOutputStream(socket.getOutputStream())
 
             val protocolLine = when (val res = readAsciiLineStrict(input, 128)) {
@@ -419,6 +452,9 @@ class LocalShareServer(
             val rawTransferId = meta.optString("transferId", "")
                 .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
                 .take(40)
+            senderDeviceId = meta.optString("senderDeviceId", "")
+                .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+                .take(64)
             val batchId = meta.optString("batchId", "")
                 .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
                 .take(40)
@@ -427,13 +463,14 @@ class LocalShareServer(
             val batchTotalBytes = meta.optLong("batchTotalBytes", totalBytes).coerceAtLeast(totalBytes)
             val sha256Enabled = meta.optBoolean("sha256", isV11)
 
-            if (!authManager.allowRequest(remoteIp)) {
+            if (!authManager.allowRequest(remoteIp, RequestBucket.TCP_TRANSFER)) {
                 writeLine(output, "RATE_LIMITED")
                 return
             }
 
-            val isDirectPeer = meta.optBoolean("direct", false) || pin.isBlank()
-            if (!isDirectPeer) {
+            // Never allow direct=true to bypass verification when a PIN was actually provided,
+            // and still enforce brute-force lockout even on blank-PIN direct requests.
+            if (pin.isNotBlank()) {
                 when (authManager.verifyTcpPin(remoteIp, pin, getPin())) {
                     is PinAuthResult.LockedOut -> {
                         writeLine(output, "RATE_LIMITED")
@@ -445,12 +482,43 @@ class LocalShareServer(
                     }
                     is PinAuthResult.Success -> Unit
                 }
+            } else if (authManager.isLockedOut(remoteIp)) {
+                writeLine(output, "RATE_LIMITED")
+                return
+            }
+
+            // If the sender fast-retried the same transferId after a drop, close the stale half-open
+            // socket immediately so it releases incomingUploadGate instead of blocking 30-45s.
+            if (rawTransferId.isNotBlank()) {
+                val staleSameTransfer = synchronized(activeUploadLock) {
+                    if (activeUploadTransferId == rawTransferId &&
+                        activeUploadRemoteIp == remoteIp &&
+                        activeUploadSocket != null &&
+                        activeUploadSocket !== socket
+                    ) {
+                        activeUploadSocket
+                    } else {
+                        null
+                    }
+                }
+                if (staleSameTransfer != null) {
+                    Log.d(TAG, "Preempting stale socket for retried transferId=$rawTransferId from $remoteIp")
+                    try {
+                        staleSameTransfer.close()
+                    } catch (_: Exception) {
+                    }
+                }
             }
 
             // Acquire upload gate only after request validation, rate-limit, and PIN auth succeed
             incomingUploadGate.withPermit {
+                synchronized(activeUploadLock) {
+                    activeUploadSocket = socket
+                    activeUploadRemoteIp = remoteIp
+                    activeUploadTransferId = rawTransferId.ifBlank { null }
+                }
                 try {
-                socket.soTimeout = 30_000
+                socket.soTimeout = 45_000
                 val pDir = File(context.filesDir, "ReceivedFiles/.partial").apply { mkdirs() }
                 partialDir = pDir
                 safeId = rawTransferId.ifBlank { UUID.randomUUID().toString() }
@@ -466,7 +534,9 @@ class LocalShareServer(
                         partialDir = pDir,
                         safeId = safeId,
                         expectedFileName = fileName,
-                        expectedSizeBytes = totalBytes
+                        expectedSizeBytes = totalBytes,
+                        expectedPeerIp = remoteIp,
+                        expectedSenderDeviceId = senderDeviceId
                     )
                 } else {
                     0L
@@ -529,11 +599,127 @@ class LocalShareServer(
                 )
 
                 val digest = MessageDigest.getInstance("SHA-256")
+                val prefixTarget = minOf(totalBytes, PartialTransferMetadata.PREFIX_HASH_MAX_BYTES)
+                val prefixDigest = MessageDigest.getInstance("SHA-256")
+                var prefixHashedBytes = 0L
+                var cachedPrefixSha256: String? = null
+
+                val tailSize = PartialTransferMetadata.TAIL_HASH_MAX_BYTES.toInt()
+                val tailRing = ByteArray(tailSize)
+                var tailWritePos = 0
+                var totalTailFed = 0L
+
+                fun updateIncrementalResumeHashes(buf: ByteArray, off: Int, len: Int) {
+                    if (len <= 0) return
+                    if (prefixHashedBytes < prefixTarget) {
+                        val prefixRemaining = (prefixTarget - prefixHashedBytes).toInt()
+                        val toPrefix = minOf(len, prefixRemaining)
+                        if (toPrefix > 0) {
+                            prefixDigest.update(buf, off, toPrefix)
+                            prefixHashedBytes += toPrefix
+                            if (prefixHashedBytes >= prefixTarget && cachedPrefixSha256 == null) {
+                                cachedPrefixSha256 = prefixDigest.digest().toHexString()
+                            }
+                        }
+                    }
+                    if (len >= tailSize) {
+                        System.arraycopy(buf, off + len - tailSize, tailRing, 0, tailSize)
+                        tailWritePos = 0
+                    } else {
+                        val first = minOf(len, tailSize - tailWritePos)
+                        System.arraycopy(buf, off, tailRing, tailWritePos, first)
+                        val rem = len - first
+                        if (rem > 0) {
+                            System.arraycopy(buf, off + first, tailRing, 0, rem)
+                        }
+                        tailWritePos = (tailWritePos + len) % tailSize
+                    }
+                    totalTailFed += len
+                }
+
+                fun persistMetadataFromRam(currentReceived: Long, status: String) {
+                    try {
+                        val prefixHex = cachedPrefixSha256 ?: run {
+                            if (prefixHashedBytes <= 0L) "" else {
+                                runCatching { (prefixDigest.clone() as MessageDigest).digest().toHexString() }
+                                    .getOrElse {
+                                        PartialTransferMetadata.computePrefixSha256(tempPart, prefixHashedBytes).second
+                                    }
+                            }
+                        }
+                        if (prefixHashedBytes > 0L && prefixHex.length == 64) {
+                            val tailLen = minOf(currentReceived, tailSize.toLong()).toInt()
+                            val tailHex = if (tailLen > 0) {
+                                val tailMd = MessageDigest.getInstance("SHA-256")
+                                if (totalTailFed < tailSize) {
+                                    tailMd.update(tailRing, 0, tailLen)
+                                } else {
+                                    val firstPart = tailSize - tailWritePos
+                                    if (firstPart > 0) tailMd.update(tailRing, tailWritePos, firstPart)
+                                    if (tailWritePos > 0) tailMd.update(tailRing, 0, tailWritePos)
+                                }
+                                tailMd.digest().toHexString()
+                            } else ""
+                            val tailOffset = if (tailLen > 0) (currentReceived - tailLen).coerceAtLeast(0L) else 0L
+
+                            PartialTransferMetadata.writeMetadata(
+                                metaFile = tempMeta,
+                                transferId = safeId,
+                                fileName = fileName,
+                                sizeBytes = totalBytes,
+                                prefixBytes = prefixHashedBytes,
+                                prefixSha256 = prefixHex,
+                                verifiedBytes = currentReceived,
+                                tailOffset = tailOffset,
+                                tailBytes = tailLen.toLong(),
+                                tailSha256 = tailHex,
+                                peerIp = remoteIp,
+                                senderDeviceId = senderDeviceId
+                            )
+                            onSessionUpdated?.invoke(
+                                TransferSessionEntity(
+                                    transferId = safeId,
+                                    fileName = fileName,
+                                    sizeBytes = totalBytes,
+                                    bytesTransferred = currentReceived,
+                                    prefixBytes = prefixHashedBytes,
+                                    prefixSha256 = prefixHex,
+                                    partialFilePath = tempPart.absolutePath,
+                                    peerIp = remoteIp,
+                                    peerName = senderName,
+                                    direction = TransferDirection.RECEIVED.name,
+                                    status = status,
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Unable to persist partial metadata from RAM for id=$safeId", e)
+                    }
+                }
+
                 var metaPersisted = verifiedOffset > 0L
                 var lastCheckpointBytes = verifiedOffset
+                var lastFullMetaBytes = verifiedOffset
 
                 if (verifiedOffset > 0L) {
-                    hashFileIntoDigest(tempPart, digest)
+                    // Disable read timeout while hashing multi-GB existing .part file so slow eMMC/SD
+                    // catch-up never triggers a spurious 45s timeout before new bytes arrive.
+                    val previousTimeout = runCatching { socket.soTimeout }.getOrDefault(45_000)
+                    runCatching { socket.soTimeout = 0 }
+                    try {
+                        val resumeSeedBuf = ByteArray(128 * 1024)
+                        FileInputStream(tempPart).use { fis ->
+                            while (true) {
+                                val read = fis.read(resumeSeedBuf)
+                                if (read <= 0) break
+                                digest.update(resumeSeedBuf, 0, read)
+                                updateIncrementalResumeHashes(resumeSeedBuf, 0, read)
+                            }
+                        }
+                    } finally {
+                        runCatching { socket.soTimeout = previousTimeout }
+                    }
                     receivedBytes = verifiedOffset
                 }
 
@@ -543,16 +729,15 @@ class LocalShareServer(
                     512 * 1024
                 }
                 val maxBuf = ByteArray(bufferCeiling)
-                var bytesSinceFlush = 0L
                 var lastUiUpdate = 0L
                 val sessionStartBytes = receivedBytes
-                val prefixTarget = minOf(totalBytes, PartialTransferMetadata.PREFIX_HASH_MAX_BYTES)
 
                 transferStartMs = System.currentTimeMillis()
                 var speedWindowStartMs = transferStartMs
                 var speedWindowStartBytes = receivedBytes
                 var smoothedSpeedBps = 0L
 
+                try {
                 FileOutputStream(tempPart, verifiedOffset > 0L).use { fos ->
                     while (receivedBytes < totalBytes) {
                         val targetChunk = adapter.activeChunkSizeBytes.coerceIn(32 * 1024, maxBuf.size)
@@ -561,14 +746,15 @@ class LocalShareServer(
                         val count = input.read(maxBuf, 0, toRead)
                         if (count <= 0) break
                         fos.write(maxBuf, 0, count)
-                        digest.update(maxBuf, 0, count)
-                        receivedBytes += count
-                        bytesSinceFlush += count
+                        val ioDurationMs = (System.currentTimeMillis() - ioStart).coerceAtLeast(0L)
 
-                        if (bytesSinceFlush >= adapter.activePlan.diskFlushIntervalBytes) {
-                            fos.flush()
-                            bytesSinceFlush = 0L
+                        digest.update(maxBuf, 0, count)
+                        if (rawTransferId.isNotBlank()) {
+                            updateIncrementalResumeHashes(maxBuf, 0, count)
                         }
+                        receivedBytes += count
+
+                        adapter.onChunkTransferred(receivedBytes - sessionStartBytes, ioDurationMs)
 
                         val shouldCheckpoint = rawTransferId.isNotBlank() &&
                             prefixTarget > 0L &&
@@ -576,65 +762,66 @@ class LocalShareServer(
                             receivedBytes < totalBytes &&
                             (!metaPersisted || (receivedBytes - lastCheckpointBytes) >= CHECKPOINT_INTERVAL_BYTES)
                         if (shouldCheckpoint) {
-                            fos.flush()
-                            persistPartialMetadata(
-                                metaFile = tempMeta,
-                                partFile = tempPart,
-                                safeId = safeId,
-                                fileName = fileName,
-                                totalBytes = totalBytes,
-                                receivedBytes = receivedBytes,
-                                peerIp = remoteIp,
-                                peerName = senderName,
-                                status = "IN_PROGRESS"
-                            )
+                            val needFullMeta = !metaPersisted ||
+                                (receivedBytes - lastFullMetaBytes) >= FULL_META_CHECKPOINT_INTERVAL_BYTES ||
+                                onSessionProgressUpdated == null
+                            if (needFullMeta) {
+                                persistMetadataFromRam(receivedBytes, "IN_PROGRESS")
+                                lastFullMetaBytes = receivedBytes
+                            } else {
+                                onSessionProgressUpdated.invoke(safeId, receivedBytes, System.currentTimeMillis())
+                            }
                             metaPersisted = true
                             lastCheckpointBytes = receivedBytes
                         }
 
-                        val ioDurationMs = (System.currentTimeMillis() - ioStart).coerceAtLeast(0L)
-                        adapter.onChunkTransferred(receivedBytes - sessionStartBytes, ioDurationMs)
-
-                    val now = System.currentTimeMillis()
-                    if (now - lastUiUpdate >= 100L || receivedBytes == totalBytes) {
-                        lastUiUpdate = now
-                        val elapsedSec = ((now - transferStartMs).coerceAtLeast(1L)) / 1000.0
-                        val avgSpeed = ((receivedBytes - sessionStartBytes).coerceAtLeast(0L) / elapsedSec).toLong()
-                        val windowElapsedMs = now - speedWindowStartMs
-                        val instantSpeed = if (windowElapsedMs >= 200L) {
-                            val windowBytes = (receivedBytes - speedWindowStartBytes).coerceAtLeast(0L)
-                            val bps = ((windowBytes * 1000.0) / windowElapsedMs.toDouble()).toLong()
-                            if (windowElapsedMs >= 1000L) {
-                                speedWindowStartMs = now
-                                speedWindowStartBytes = receivedBytes
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiUpdate >= 180L || receivedBytes == totalBytes) {
+                            lastUiUpdate = now
+                            val elapsedSec = ((now - transferStartMs).coerceAtLeast(1L)) / 1000.0
+                            val avgSpeed = ((receivedBytes - sessionStartBytes).coerceAtLeast(0L) / elapsedSec).toLong()
+                            val windowElapsedMs = now - speedWindowStartMs
+                            val instantSpeed = if (windowElapsedMs >= 200L) {
+                                val windowBytes = (receivedBytes - speedWindowStartBytes).coerceAtLeast(0L)
+                                val bps = ((windowBytes * 1000.0) / windowElapsedMs.toDouble()).toLong()
+                                if (windowElapsedMs >= 1000L) {
+                                    speedWindowStartMs = now
+                                    speedWindowStartBytes = receivedBytes
+                                }
+                                bps
+                            } else {
+                                avgSpeed
                             }
-                            bps
-                        } else {
-                            avgSpeed
+                            smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
+                                instantSpeed.coerceAtLeast(avgSpeed)
+                            } else {
+                                ((smoothedSpeedBps * 6L + instantSpeed * 4L) / 10L).coerceAtLeast(1L)
+                            }
+                            _activeReceive.value = ActiveTransferState(
+                                fileName = fileName,
+                                peerName = senderName,
+                                direction = TransferDirection.RECEIVED,
+                                transferredBytes = receivedBytes,
+                                totalBytes = totalBytes,
+                                speedBytesPerSec = smoothedSpeedBps,
+                                isTurbo = isTurboMode(),
+                                chunkSizeKb = adapter.activePlan.chunkSizeKb,
+                                integrityLabel = adapter.activePlan.integrityMode,
+                                isResuming = verifiedOffset > 0L,
+                                currentFileIndex = batchIndex,
+                                totalFiles = batchTotal
+                            )
                         }
-                        smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
-                            instantSpeed.coerceAtLeast(avgSpeed)
-                        } else {
-                            ((smoothedSpeedBps * 6L + instantSpeed * 4L) / 10L).coerceAtLeast(1L)
-                        }
-                        _activeReceive.value = ActiveTransferState(
-                            fileName = fileName,
-                            peerName = senderName,
-                            direction = TransferDirection.RECEIVED,
-                            transferredBytes = receivedBytes,
-                            totalBytes = totalBytes,
-                            speedBytesPerSec = smoothedSpeedBps,
-                            isTurbo = isTurboMode(),
-                            chunkSizeKb = adapter.activePlan.chunkSizeKb,
-                            integrityLabel = adapter.activePlan.integrityMode,
-                            isResuming = verifiedOffset > 0L,
-                            currentFileIndex = batchIndex,
-                            totalFiles = batchTotal
-                        )
                     }
+                    fos.flush()
                 }
-                fos.flush()
-            }
+                } catch (streamEx: Exception) {
+                    if (rawTransferId.isNotBlank() && receivedBytes in 1 until totalBytes && tempPart.exists()) {
+                        persistMetadataFromRam(receivedBytes, "INTERRUPTED")
+                        keepPartialForResume = true
+                    }
+                    throw streamEx
+                }
 
             if (receivedBytes == totalBytes) {
                 var integrityOk = true
@@ -745,29 +932,28 @@ class LocalShareServer(
                     transferKey = transferKey
                 )
             } else if (rawTransferId.isNotBlank() && receivedBytes in 1 until totalBytes && tempPart.exists()) {
-                persistPartialMetadata(
-                    metaFile = tempMeta,
-                    partFile = tempPart,
-                    safeId = safeId,
-                    fileName = fileName,
-                    totalBytes = totalBytes,
-                    receivedBytes = receivedBytes,
-                    peerIp = remoteIp,
-                    peerName = senderName,
-                    status = "INTERRUPTED"
-                )
+                persistMetadataFromRam(receivedBytes, "INTERRUPTED")
                 keepPartialForResume = true
             }
                 } finally {
+                    synchronized(activeUploadLock) {
+                        if (activeUploadSocket === socket) {
+                            activeUploadSocket = null
+                            activeUploadRemoteIp = null
+                            activeUploadTransferId = null
+                        }
+                    }
                     _activeReceive.value = null
                 }
             }
             pendingExport?.let { scheduleAsyncExport(it) }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "TCP transfer interrupted for id=$safeId: ${e.javaClass.simpleName}")
             val pFile = partialFile
             val mFile = metaFile
-            if (safeId.isNotBlank() && receivedBytes in 1 until totalBytes && pFile?.exists() == true && mFile != null) {
+            if (!keepPartialForResume && safeId.isNotBlank() && receivedBytes in 1 until totalBytes && pFile?.exists() == true && mFile != null) {
                 persistPartialMetadata(
                     metaFile = mFile,
                     partFile = pFile,
@@ -777,10 +963,11 @@ class LocalShareServer(
                     receivedBytes = receivedBytes,
                     peerIp = remoteIp,
                     peerName = senderName,
+                    senderDeviceId = senderDeviceId,
                     status = "INTERRUPTED"
                 )
                 keepPartialForResume = true
-            } else if (receivedBytes > 0L) {
+            } else if (!keepPartialForResume && receivedBytes > 0L) {
                 onTransferCompleted(
                     TransferHistoryEntity(
                         fileName = fileName,
@@ -828,6 +1015,7 @@ class LocalShareServer(
         receivedBytes: Long,
         peerIp: String,
         peerName: String,
+        senderDeviceId: String = "",
         status: String
     ) {
         try {
@@ -847,7 +1035,9 @@ class LocalShareServer(
                     verifiedBytes = receivedBytes,
                     tailOffset = tailHash?.offset ?: 0L,
                     tailBytes = tailHash?.length ?: 0L,
-                    tailSha256 = tailHash?.sha256.orEmpty()
+                    tailSha256 = tailHash?.sha256.orEmpty(),
+                    peerIp = peerIp,
+                    senderDeviceId = senderDeviceId
                 )
                 onSessionUpdated?.invoke(
                     TransferSessionEntity(
@@ -896,10 +1086,10 @@ class LocalShareServer(
             )
             return
         }
-        val adapter = performanceEngine.createTransferSessionAdapter()
-        val plan = adapter.activePlan
-        activeSockets.add(socket)
         try {
+            val adapter = performanceEngine.createTransferSessionAdapter()
+            val plan = adapter.activePlan
+            activeSockets.add(socket)
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
             socket.tcpNoDelay = true
             socket.receiveBufferSize = plan.socketBufferBytes
@@ -950,7 +1140,12 @@ class LocalShareServer(
             }
             socket.soTimeout = 30_000
 
-            if (!authManager.allowRequest(remoteIp)) {
+            val bucket = if (method == "GET" && path == "/info") {
+                RequestBucket.INFO_PROBE
+            } else {
+                RequestBucket.WEB_HTTP
+            }
+            if (!authManager.allowRequest(remoteIp, bucket)) {
                 sendHttpResponse(
                     output = output,
                     status = "429 Too Many Requests",
@@ -961,11 +1156,6 @@ class LocalShareServer(
                 return
             }
 
-            if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
-                output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
-                output.flush()
-            }
-
             when {
                 method == "GET" && (path == "/" || path == "/index.html") -> {
                     val html = WebPortalHtml.build(getDeviceName())
@@ -973,6 +1163,7 @@ class LocalShareServer(
                 }
 
                 method == "GET" && path == "/info" -> {
+                    val cachedPlan = performanceEngine.currentPlan()
                     val modelLabel = "${android.os.Build.MANUFACTURER.orEmpty()} ${android.os.Build.MODEL.orEmpty()}".trim().take(48)
                     val infoJson = JSONObject().apply {
                         put("deviceName", getDeviceName())
@@ -980,8 +1171,8 @@ class LocalShareServer(
                         put("tcpPort", _tcpPort.value)
                         put("httpPort", _httpPort.value)
                         put("turbo", isTurboMode())
-                        put("autoOptimized", plan.autoEnabled)
-                        put("tier", plan.tier.name)
+                        put("autoOptimized", cachedPlan.autoEnabled)
+                        put("tier", cachedPlan.tier.name)
                         put("sharedFileCount", getSharedFiles().size)
                         put("maxUploadBytes", getMaxTransferBytes())
                         put("authMode", "bearer-session")
@@ -1006,7 +1197,7 @@ class LocalShareServer(
 
                 method == "GET" && path == "/api/files" -> {
                     val token = extractBearerToken(headers)
-                    if (!authManager.validateSession(token, remoteIp)) {
+                    if (!authManager.validateSession(token, remoteIp, slideExpiry = false)) {
                         sendHttpResponse(
                             output,
                             "401 Unauthorized",
@@ -1103,6 +1294,8 @@ class LocalShareServer(
                     sendHttpResponse(output, "404 Not Found", "application/json; charset=utf-8", """{"error":"Not found"}""")
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "HTTP client handling error: ${e.javaClass.simpleName}")
         } finally {
@@ -1248,6 +1441,15 @@ class LocalShareServer(
                     startByte = parsedStart
                     endByte = (parsedEnd ?: (totalSize - 1L)).coerceIn(startByte, totalSize - 1L)
                     isPartial = true
+                } else {
+                    sendHttpResponse(
+                        output = output,
+                        status = "416 Range Not Satisfiable",
+                        contentType = "application/json; charset=utf-8",
+                        body = """{"error":"Requested range not satisfiable"}""",
+                        extraHeaders = mapOf("Content-Range" to "bytes */$totalSize")
+                    )
+                    return
                 }
             }
         }
@@ -1308,9 +1510,14 @@ class LocalShareServer(
                     var toSkip = startByte
                     val skipBuf = ByteArray(64 * 1024)
                     while (toSkip > 0L) {
-                        val skipped = stream.read(skipBuf, 0, minOf(skipBuf.size.toLong(), toSkip).toInt())
-                        if (skipped <= 0) break
-                        toSkip -= skipped
+                        val skippedFast = runCatching { stream.skip(toSkip) }.getOrDefault(0L)
+                        if (skippedFast > 0L) {
+                            toSkip -= skippedFast
+                        } else {
+                            val read = stream.read(skipBuf, 0, minOf(skipBuf.size.toLong(), toSkip).toInt())
+                            if (read <= 0) break
+                            toSkip -= read
+                        }
                     }
                 }
 
@@ -1337,7 +1544,7 @@ class LocalShareServer(
                     adapter.onChunkTransferred(sentBytes, System.currentTimeMillis() - ioStart)
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUi >= 120L || remaining == 0L) {
+                    if (now - lastUi >= 180L || remaining == 0L) {
                         lastUi = now
                         val sec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
                         _activeWebSend.value = ActiveTransferState(
@@ -1371,10 +1578,15 @@ class LocalShareServer(
                     protocol = "HTTP Web",
                     localFilePath = null,
                     mimeType = item.mimeType,
-                    transferKey = "web-dl:${stableShareId(item)}:$remoteIp:${startMs / 10_000L}"
+                    transferKey = "web-dl:${stableShareId(item)}:$remoteIp:$startMs:${UUID.randomUUID().toString().take(8)}"
                 )
                 onTransferCompleted(completedEntity)
-                onBatchTransferCompleted?.invoke(TransferBatchCompletion(entity = completedEntity))
+                onBatchTransferCompleted?.invoke(
+                    TransferBatchCompletion(
+                        entity = completedEntity,
+                        isWebDownload = true
+                    )
+                )
             }
         } catch (e: Exception) {
             Log.w(TAG, "Web download interrupted: ${e.javaClass.simpleName}")
@@ -1431,8 +1643,8 @@ class LocalShareServer(
         val rawName = headers["x-file-name"]?.let { decodeUtf8(it) }
             ?: "upload_${System.currentTimeMillis()}.bin"
         val fileName = NetworkUtils.sanitizeFileName(rawName)
-        val mimeType = headers["content-type"]?.replace(Regex("[\\r\\n]"), "")?.take(128)
-            ?: "application/octet-stream"
+        val rawMime = headers["content-type"]?.substringBefore(';')?.trim()?.replace(Regex("[\\r\\n]"), "")?.take(128)
+        val mimeType = NetworkUtils.resolveMimeTypeForFileName(fileName, rawMime)
         val senderName = headers["x-sender-name"]?.let { decodeUtf8(it) }
             ?.trim()?.take(64)?.ifBlank { "Web ($remoteIp)" } ?: "Web ($remoteIp)"
 
@@ -1456,6 +1668,12 @@ class LocalShareServer(
             return
         }
 
+        // Send 100 Continue only after approval so rejected uploads never stream payload bytes
+        if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
+            output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+        }
+
         val uploadId = "web_${UUID.randomUUID()}"
         activePartialIds.add(uploadId)
         val tempFile = PartialTransferMetadata.partFileFor(partialDir, uploadId)
@@ -1469,7 +1687,6 @@ class LocalShareServer(
         val maxBuf = ByteArray(uploadBufCeiling)
         var received = 0L
         var completed = false
-        var bytesSinceFlush = 0L
         val startMs = System.currentTimeMillis()
         var lastUi = 0L
         var speedWindowStartMs = startMs
@@ -1486,15 +1703,10 @@ class LocalShareServer(
                     if (count <= 0) break
                     fos.write(maxBuf, 0, count)
                     received += count
-                    bytesSinceFlush += count
-                    if (bytesSinceFlush >= adapter.activePlan.diskFlushIntervalBytes) {
-                        fos.flush()
-                        bytesSinceFlush = 0L
-                    }
                     adapter.onChunkTransferred(received, System.currentTimeMillis() - ioStart)
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUi >= 100L || received == contentLength) {
+                    if (now - lastUi >= 180L || received == contentLength) {
                         lastUi = now
                         val sec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
                         val avgSpeed = (received / sec).toLong()
@@ -1610,17 +1822,6 @@ class LocalShareServer(
             offset += read
         }
         return if (offset == length) String(buf, StandardCharsets.UTF_8) else null
-    }
-
-    private fun hashFileIntoDigest(file: File, digest: MessageDigest) {
-        val buf = ByteArray(128 * 1024)
-        FileInputStream(file).use { fis ->
-            while (true) {
-                val read = fis.read(buf)
-                if (read <= 0) break
-                digest.update(buf, 0, read)
-            }
-        }
     }
 
     private fun ByteArray.toHexString(): String = joinToString("") { "%02x".format(it) }

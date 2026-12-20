@@ -67,10 +67,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -101,26 +101,16 @@ fun FastShareTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Image(
-                painter = painterResource(id = R.drawable.fast_share_logo),
-                contentDescription = strings.appTitle,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.size(36.dp)
-            )
-            Text(
-                text = strings.appTitle,
-                style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp),
-                color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-        }
+        Text(
+            text = strings.appTitle,
+            style = MaterialTheme.typography.titleLarge.copy(fontSize = 21.sp),
+            color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(start = 4.dp)
+        )
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -210,6 +200,7 @@ fun SectionLabel(
 @Composable
 fun FastShareCard(
     modifier: Modifier = Modifier,
+    contentPadding: Dp = 20.dp,
     content: @Composable () -> Unit
 ) {
     val fastShareColors = LocalFastShareColors.current
@@ -220,7 +211,7 @@ fun FastShareCard(
         border = BorderStroke(fastShareColors.cardBorderWidth, fastShareColors.subtleOutline),
         shadowElevation = fastShareColors.cardShadowElevation
     ) {
-        Box(modifier = Modifier.padding(20.dp)) {
+        Box(modifier = Modifier.padding(contentPadding)) {
             content()
         }
     }

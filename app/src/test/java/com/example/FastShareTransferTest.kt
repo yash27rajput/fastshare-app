@@ -1053,6 +1053,147 @@ class FastShareTransferTest {
         val pausedResult = job.await()
         assertEquals(TransferStatus.PAUSED, pausedResult.status)
     }
+
+    @Test
+    fun `resending the exact same file back to back succeeds cleanly without hang or collision`(): Unit = runBlocking {
+        val completedEntries = CopyOnWriteArrayList<TransferHistoryEntity>()
+        val completedLatch = CountDownLatch(2)
+
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "2244" },
+            getDeviceName = { "Receiver" },
+            isAutoAccept = { true },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            onTransferCompleted = { entity ->
+                completedEntries.add(entity)
+                completedLatch.countDown()
+            }
+        )
+        server = srv
+        val (tcpPort, _) = srv.start()
+
+        val srcFile = createTestFile("same_movie_clip.mp4", 420 * 1024, seed = 73)
+        val item = SelectedFileItem(
+            uri = Uri.fromFile(srcFile),
+            displayName = srcFile.name,
+            sizeBytes = srcFile.length(),
+            mimeType = "video/mp4"
+        )
+        val client = LocalShareClient(context, engine)
+
+        val firstResult = client.sendFile(
+            file = item,
+            targetIp = "127.0.0.1",
+            targetPort = tcpPort,
+            targetName = "Receiver",
+            pin = "2244",
+            senderName = "Sender",
+            turboMode = true,
+            onProgress = {}
+        )
+        assertEquals(TransferStatus.DONE, firstResult.status)
+        assertEquals(srcFile.length(), firstResult.bytesTransferred)
+
+        val secondResult = client.sendFile(
+            file = item,
+            targetIp = "127.0.0.1",
+            targetPort = tcpPort,
+            targetName = "Receiver",
+            pin = "2244",
+            senderName = "Sender",
+            turboMode = true,
+            onProgress = {}
+        )
+        assertEquals(TransferStatus.DONE, secondResult.status)
+        assertEquals(srcFile.length(), secondResult.bytesTransferred)
+
+        assertTrue(completedLatch.await(5, TimeUnit.SECONDS))
+        assertEquals(2, completedEntries.size)
+        assertTrue(completedEntries.all { it.status == TransferStatus.DONE.name })
+        org.junit.Assert.assertNotEquals(completedEntries[0].localFilePath, completedEntries[1].localFilePath)
+    }
+
+    @Test
+    fun `resuming transfer larger than prefix threshold verifies circular RAM tail hash and completes accurately`(): Unit = runBlocking {
+        val completedEntries = CopyOnWriteArrayList<TransferHistoryEntity>()
+        val completedLatch = CountDownLatch(1)
+
+        val srv = LocalShareServer(
+            context = context,
+            scope = serverScope,
+            performanceEngine = engine,
+            getPin = { "7788" },
+            getDeviceName = { "Receiver" },
+            isAutoAccept = { true },
+            isTurboMode = { true },
+            getSaveFolderUri = { null },
+            onTransferCompleted = { entity ->
+                completedEntries.add(entity)
+                completedLatch.countDown()
+            }
+        )
+        server = srv
+        val (tcpPort, _) = srv.start()
+
+        val srcFile = createTestFile("large_resume_ram_tail.bin", 640 * 1024, seed = 41)
+        val allBytes = srcFile.readBytes()
+        // Exceed PREFIX_HASH_MAX_BYTES (256 KB) and TAIL_HASH_MAX_BYTES (64 KB)
+        val partialCut = 384 * 1024
+        val transferId = LocalShareClient.buildStableTransferId(srcFile.name, srcFile.length(), "127.0.0.1")
+
+        Socket("127.0.0.1", tcpPort).use { socket ->
+            socket.soTimeout = 5_000
+            val out = socket.getOutputStream()
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))
+            val meta = JSONObject().apply {
+                put("pin", "7788")
+                put("senderName", "Sender")
+                put("fileName", srcFile.name)
+                put("sizeBytes", srcFile.length())
+                put("transferId", transferId)
+                put("sha256", true)
+            }
+            out.write("${LocalShareServer.PROTOCOL_HEADER}\n$meta\n".toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+            assertEquals("OK", reader.readLine())
+            out.write(allBytes, 0, partialCut)
+            out.flush()
+        }
+
+        delay(350L)
+        val item = SelectedFileItem(
+            uri = Uri.fromFile(srcFile),
+            displayName = srcFile.name,
+            sizeBytes = srcFile.length(),
+            mimeType = "application/octet-stream"
+        )
+        val client = LocalShareClient(context, engine)
+        val resumeProgressSeen = mutableListOf<Long>()
+        val resumeResult = client.sendFile(
+            file = item,
+            targetIp = "127.0.0.1",
+            targetPort = tcpPort,
+            targetName = "Receiver",
+            pin = "7788",
+            senderName = "Sender",
+            turboMode = true,
+            onProgress = { state -> resumeProgressSeen.add(state.transferredBytes) }
+        )
+
+        assertEquals(TransferStatus.DONE, resumeResult.status)
+        assertEquals(partialCut.toLong(), resumeResult.resumedFromBytes)
+        assertEquals(srcFile.length(), resumeResult.bytesTransferred)
+        assertTrue(resumeProgressSeen.isNotEmpty())
+        assertTrue(completedLatch.await(5, TimeUnit.SECONDS))
+        val savedPath = completedEntries.first().localFilePath!!
+        if (!savedPath.startsWith("content://")) {
+            assertArrayEquals(allBytes, File(savedPath).readBytes())
+        }
+    }
 }
 
 

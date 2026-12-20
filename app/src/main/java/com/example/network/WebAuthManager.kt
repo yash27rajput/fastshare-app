@@ -11,6 +11,12 @@ sealed interface PinAuthResult {
     data class LockedOut(val retryAfterSec: Long) : PinAuthResult
 }
 
+enum class RequestBucket {
+    WEB_HTTP,
+    INFO_PROBE,
+    TCP_TRANSFER
+}
+
 /**
  * Manages secure PIN authentication, brute-force lockouts, per-IP sliding-window rate limiting,
  * cryptographically random session tokens with expiration, and short-lived single-use download tickets.
@@ -36,11 +42,13 @@ class WebAuthManager(
         const val DEFAULT_SESSION_TTL_MS = 15 * 60_000L
         const val DEFAULT_MAX_SESSION_LIFETIME_MS = 60 * 60_000L
         const val DEFAULT_MAX_REQUESTS_PER_WINDOW = 90
+        const val DEFAULT_MAX_INFO_REQUESTS_PER_WINDOW = 240
+        const val DEFAULT_MAX_TCP_REQUESTS_PER_WINDOW = 600
         const val DEFAULT_RATE_WINDOW_MS = 60_000L
-        const val DEFAULT_DOWNLOAD_TICKET_TTL_MS = 60_000L
+        const val DEFAULT_DOWNLOAD_TICKET_TTL_MS = 10 * 60_000L
         private const val MAX_ACTIVE_SESSIONS = 32
         private const val MAX_ACTIVE_TICKETS = 64
-        private const val MAX_RANGE_TICKET_USES = 8
+        internal const val MAX_RANGE_TICKET_USES = 64
         private const val ATTEMPT_RESET_WINDOW_MS = 5 * 60_000L
     }
 
@@ -68,32 +76,52 @@ class WebAuthManager(
 
     private val secureRandom = SecureRandom()
     private val failureByIp = ConcurrentHashMap<String, FailureRecord>()
-    private val rateWindowByIp = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val webRateWindowByIp = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val infoRateWindowByIp = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val tcpRateWindowByIp = ConcurrentHashMap<String, ArrayDeque<Long>>()
     private val sessions = ConcurrentHashMap<String, SessionRecord>()
     private val downloadTickets = ConcurrentHashMap<String, DownloadTicket>()
     private val lock = Any()
 
     /**
-     * Checks general per-IP sliding-window request rate limit.
-     * Returns true if allowed, false if rate-limited.
+     * Checks per-IP sliding-window request rate limit for the specified traffic bucket.
+     * Keeping TCP transfers, /info probes, and Web HTTP API in separate buckets prevents
+     * 100+ file batches or LAN discovery probes from starving browser or transfer requests.
      */
-    fun allowRequest(clientIp: String): Boolean = synchronized(lock) {
+    fun allowRequest(
+        clientIp: String,
+        bucket: RequestBucket = RequestBucket.WEB_HTTP
+    ): Boolean = synchronized(lock) {
         val now = clock()
         val key = clientIp.ifBlank { "unknown" }
-        val timestamps = rateWindowByIp.getOrPut(key) { ArrayDeque() }
+        val (map, limit) = when (bucket) {
+            RequestBucket.WEB_HTTP -> webRateWindowByIp to maxRequestsPerWindow
+            RequestBucket.INFO_PROBE -> infoRateWindowByIp to DEFAULT_MAX_INFO_REQUESTS_PER_WINDOW
+            RequestBucket.TCP_TRANSFER -> tcpRateWindowByIp to DEFAULT_MAX_TCP_REQUESTS_PER_WINDOW
+        }
+        val timestamps = map.getOrPut(key) { ArrayDeque() }
         val cutoff = now - rateWindowMs
         while (timestamps.isNotEmpty() && timestamps.first() < cutoff) {
             timestamps.removeFirst()
         }
-        if (timestamps.size >= maxRequestsPerWindow) {
+        if (timestamps.size >= limit) {
             return false
         }
         timestamps.addLast(now)
-        // Evict stale IP buckets if map grows large
-        if (rateWindowByIp.size > 128) {
-            rateWindowByIp.entries.removeIf { it.value.isEmpty() || it.value.last() < cutoff }
+        if (map.size > 128) {
+            map.entries.removeIf { it.value.isEmpty() || it.value.last() < cutoff }
         }
         true
+    }
+
+    /**
+     * Returns true if [clientIp] is currently locked out after too many failed PIN attempts.
+     */
+    fun isLockedOut(clientIp: String): Boolean = synchronized(lock) {
+        val now = clock()
+        pruneExpiredLocked(now)
+        val record = failureByIp[clientIp.ifBlank { "unknown" }] ?: return false
+        record.lockedUntilMs > now
     }
 
     /**
@@ -157,6 +185,7 @@ class WebAuthManager(
         synchronized(lock) {
             val now = clock()
             val key = clientIp.ifBlank { "unknown" }
+            pruneExpiredLocked(now)
             val record = failureByIp.getOrPut(key) { FailureRecord() }
             if (record.lockedUntilMs > now) {
                 val retrySec = ((record.lockedUntilMs - now + 999L) / 1000L).coerceAtLeast(1L)
@@ -187,10 +216,15 @@ class WebAuthManager(
         }
 
     /**
-     * Validates an active Bearer token for the given client IP and slides expiration forward
-     * within the absolute max session lifetime.
+     * Validates an active Bearer token for the given client IP.
+     * Set [slideExpiry] to false for passive background polling (e.g. GET /api/files)
+     * so idle sessions expire naturally.
      */
-    fun validateSession(token: String?, clientIp: String): Boolean = synchronized(lock) {
+    fun validateSession(
+        token: String?,
+        clientIp: String,
+        slideExpiry: Boolean = true
+    ): Boolean = synchronized(lock) {
         if (token.isNullOrBlank()) return false
         val now = clock()
         pruneExpiredLocked(now)
@@ -202,7 +236,9 @@ class WebAuthManager(
             sessions.remove(token)
             return false
         }
-        record.expiresAtMs = minOf(now + sessionTtlMs, absoluteLimit)
+        if (slideExpiry) {
+            record.expiresAtMs = minOf(now + sessionTtlMs, absoluteLimit)
+        }
         true
     }
 
@@ -279,12 +315,9 @@ class WebAuthManager(
         sessions.clear()
         downloadTickets.clear()
         failureByIp.clear()
-        rateWindowByIp.clear()
-    }
-
-    fun activeSessionCount(): Int = synchronized(lock) {
-        pruneExpiredLocked(clock())
-        sessions.size
+        webRateWindowByIp.clear()
+        infoRateWindowByIp.clear()
+        tcpRateWindowByIp.clear()
     }
 
     private fun pruneExpiredLocked(now: Long) {
@@ -292,6 +325,11 @@ class WebAuthManager(
             now >= rec.expiresAtMs || now >= rec.createdAtMs + maxSessionLifetimeMs
         }
         downloadTickets.entries.removeIf { (_, rec) -> now >= rec.expiresAtMs }
+        failureByIp.entries.removeIf { (_, rec) ->
+            val lockoutExpired = rec.lockedUntilMs <= now
+            val attemptsExpired = rec.firstFailureMs == 0L || (now - rec.firstFailureMs > ATTEMPT_RESET_WINDOW_MS)
+            lockoutExpired && (rec.failedCount == 0 || attemptsExpired)
+        }
     }
 
     private fun generateRandomHex(numBytes: Int): String {

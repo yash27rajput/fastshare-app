@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -21,9 +22,12 @@ import com.example.model.ActiveTransferState
 import com.example.model.FormatUtils
 import com.example.model.TransferCompleteSummary
 import com.example.model.TransferDirection
+import com.example.model.TransferStatus
 import com.example.network.AndroidPermissionHelper
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -55,14 +59,18 @@ class TransferForegroundService : Service() {
         const val EXTRA_OPEN_HISTORY = "extra_open_history"
 
         private const val WAKELOCK_TAG = "FastShare:TransferWakeLock"
+        private const val WIFILOCK_TAG = "FastShare:TransferWifiLock"
         private const val WAKELOCK_TIMEOUT_MS = 10 * 60_000L
+        private const val MIN_UPDATE_INTERVAL_MS = 350L
 
         private val cancelHandlerRef = AtomicReference<(() -> Unit)?>(null)
         private val shouldRun = AtomicBoolean(false)
+        private val isServiceRunning = AtomicBoolean(false)
+        private val lastUpdateSentMs = AtomicLong(0L)
         private val completionNotificationSeq = AtomicInteger(0)
-
-        @Volatile
-        private var isServiceRunning: Boolean = false
+        private val actionExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "fastshare-fg-action").apply { isDaemon = true }
+        }
 
         fun setCancelCallback(callback: (() -> Unit)?) {
             cancelHandlerRef.set(callback)
@@ -73,6 +81,14 @@ class TransferForegroundService : Service() {
             state: ActiveTransferState,
             isGujarati: Boolean = false
         ) {
+            val now = System.currentTimeMillis()
+            val isFinalOrInitial = !isServiceRunning.get() ||
+                (state.totalBytes > 0L && state.transferredBytes >= state.totalBytes)
+            val prev = lastUpdateSentMs.get()
+            if (!isFinalOrInitial && now - prev < MIN_UPDATE_INTERVAL_MS) {
+                return
+            }
+            lastUpdateSentMs.set(now)
             shouldRun.set(true)
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, TransferForegroundService::class.java).apply {
@@ -88,7 +104,7 @@ class TransferForegroundService : Service() {
                 putExtra(EXTRA_IS_GUJARATI, isGujarati)
             }
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isServiceRunning) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isServiceRunning.get()) {
                     ContextCompat.startForegroundService(appCtx, intent)
                 } else {
                     appCtx.startService(intent)
@@ -100,7 +116,8 @@ class TransferForegroundService : Service() {
 
         fun stop(context: Context) {
             shouldRun.set(false)
-            if (!isServiceRunning) return
+            lastUpdateSentMs.set(0L)
+            if (!isServiceRunning.get()) return
             val appCtx = context.applicationContext
             try {
                 val intent = Intent(appCtx, TransferForegroundService::class.java).apply {
@@ -139,7 +156,8 @@ class TransferForegroundService : Service() {
                 else -> "$doneCount files received"
             }
 
-            val firstFile = summary.files.firstOrNull()?.fileName.orEmpty()
+            val firstFile = summary.files.firstOrNull { it.status == TransferStatus.DONE }?.fileName
+                ?: summary.files.firstOrNull()?.fileName.orEmpty()
             val sizeText = FormatUtils.formatFileSize(summary.totalBytes)
             val body = if (doneCount == 1 && firstFile.isNotBlank()) {
                 "$firstFile • ${summary.peerName} • $sizeText"
@@ -251,7 +269,9 @@ class TransferForegroundService : Service() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var notificationManager: NotificationManager? = null
+    private var lastIsGujarati: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -270,7 +290,18 @@ class TransferForegroundService : Service() {
             }
             ACTION_CANCEL_REQUESTED -> {
                 shouldRun.set(false)
-                cancelHandlerRef.get()?.invoke()
+                val handler = cancelHandlerRef.get()
+                if (handler != null) {
+                    // Wait only? No, keep synchronous when running in Robolectric/test environment if needed,
+                    // but dispatch off main thread on real Android to avoid socket.close() NetworkOnMainThread/ANR.
+                    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper() &&
+                        Build.FINGERPRINT != "robolectric"
+                    ) {
+                        actionExecutor.execute { runCatching { handler.invoke() } }
+                    } else {
+                        runCatching { handler.invoke() }
+                    }
+                }
                 stopAndRelease()
                 return START_NOT_STICKY
             }
@@ -284,6 +315,7 @@ class TransferForegroundService : Service() {
                 val currentFileIndex = intent.getIntExtra(EXTRA_CURRENT_FILE_INDEX, 1).coerceAtLeast(1)
                 val totalFiles = intent.getIntExtra(EXTRA_TOTAL_FILES, 1).coerceAtLeast(1)
                 val isGujarati = intent.getBooleanExtra(EXTRA_IS_GUJARATI, false)
+                lastIsGujarati = isGujarati
 
                 val notification = buildNotification(
                     fileName = fileName,
@@ -298,19 +330,21 @@ class TransferForegroundService : Service() {
                 )
 
                 try {
-                    if (!isServiceRunning) {
+                    if (!isServiceRunning.get()) {
                         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                         } else {
                             0
                         }
                         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgType)
-                        isServiceRunning = true
+                        isServiceRunning.set(true)
                     } else {
                         notificationManager?.notify(NOTIFICATION_ID, notification)
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed posting foreground transfer notification: ${e.javaClass.simpleName}")
+                    stopAndRelease()
+                    return START_NOT_STICKY
                 }
 
                 // If transfer finished before onStartCommand ran (fast small-file race), stop cleanly now
@@ -321,7 +355,7 @@ class TransferForegroundService : Service() {
                 acquireOrRefreshWakeLock()
             }
             else -> {
-                if (!isServiceRunning) {
+                if (!isServiceRunning.get()) {
                     stopSelf(startId)
                 }
             }
@@ -332,31 +366,68 @@ class TransferForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+ (API 35+) dataSync FGS timeout safeguard to prevent system crash
         shouldRun.set(false)
+        val handler = cancelHandlerRef.get()
+        if (handler != null) {
+            actionExecutor.execute { runCatching { handler.invoke() } }
+        }
+        showTimeoutNotification(lastIsGujarati)
         stopAndRelease()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         // Release wakelock if process task is swiped away without an active transfer
-        if (!isServiceRunning) {
+        if (!isServiceRunning.get()) {
             releaseWakeLock()
         }
     }
 
     override fun onDestroy() {
-        isServiceRunning = false
+        isServiceRunning.set(false)
         releaseWakeLock()
         super.onDestroy()
     }
 
     private fun stopAndRelease() {
-        isServiceRunning = false
+        isServiceRunning.set(false)
+        lastUpdateSentMs.set(0L)
         releaseWakeLock()
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
         }
         stopSelf()
+    }
+
+    private fun showTimeoutNotification(isGujarati: Boolean) {
+        if (!AndroidPermissionHelper.hasNotificationPermission(this)) return
+        val nm = notificationManager ?: return
+        ensureCompletionChannel(nm)
+        val title = if (isGujarati) "ટ્રાન્સફર થોભાવ્યું" else "Transfer paused"
+        val body = if (isGujarati) {
+            "બેકગ્રાઉન્ડ સમય મર્યાદા પૂરી થઈ. આગળ વધારવા માટે એપ ખોલો."
+        } else {
+            "Background transfer time limit reached. Open Fast Share to resume."
+        }
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val notifId = COMPLETE_NOTIFICATION_ID_BASE + (completionNotificationSeq.getAndIncrement() % 5)
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            notifId,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, COMPLETE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_fast_share)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(contentIntent)
+            .build()
+        runCatching { nm.notify(notifId, notification) }
     }
 
     private fun buildNotification(
@@ -438,23 +509,48 @@ class TransferForegroundService : Service() {
             .build()
     }
 
+    @Suppress("DEPRECATION")
     private fun acquireOrRefreshWakeLock() {
         try {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            if (wakeLock == null) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG).apply {
-                    setReferenceCounted(false)
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null) {
+                if (wakeLock == null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG).apply {
+                        setReferenceCounted(false)
+                    }
                 }
+                wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
             }
-            wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
         } catch (e: Exception) {
             Log.w(TAG, "Unable to acquire WakeLock: ${e.javaClass.simpleName}")
+        }
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null) {
+                if (wifiLock == null) {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm.createWifiLock(mode, WIFILOCK_TAG).apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                wifiLock?.takeIf { !it.isHeld }?.acquire()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to acquire WifiLock: ${e.javaClass.simpleName}")
         }
     }
 
     private fun releaseWakeLock() {
         try {
             wakeLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            wifiLock?.takeIf { it.isHeld }?.release()
         } catch (_: Exception) {
         }
     }

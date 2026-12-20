@@ -1,11 +1,11 @@
 package com.example.data.local
 
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -126,7 +126,7 @@ object FileManagerHelper {
                 availableBytes = available,
                 totalBytes = total,
                 tempPartialBytes = partialBytes,
-                isLowStorage = available in 1L until LOW_STORAGE_THRESHOLD_BYTES
+                isLowStorage = total > 0L && available < LOW_STORAGE_THRESHOLD_BYTES
             )
         } catch (_: Exception) {
             StorageStatus()
@@ -188,10 +188,13 @@ object FileManagerHelper {
         return removed
     }
 
-    fun cleanupStalePartialsOnStartup(context: Context): Int {
+    fun cleanupStalePartialsOnStartup(
+        context: Context,
+        activeTransferIds: Set<String> = emptySet()
+    ): Int {
         return cleanupAppTempFiles(
             context = context,
-            activeTransferIds = emptySet(),
+            activeTransferIds = activeTransferIds,
             retentionMs = DEFAULT_AUTO_CLEANUP_AGE_MS
         )
     }
@@ -206,16 +209,22 @@ object FileManagerHelper {
                     val f = uri.path?.let { File(it) }
                     f != null && f.exists() && f.isFile
                 } else {
+                    try {
+                        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { return true }
+                    } catch (_: java.io.FileNotFoundException) {
+                        return false
+                    } catch (_: SecurityException) {
+                        return false
+                    } catch (_: Exception) {
+                        // Fall back to lightweight query for virtual providers
+                    }
                     context.contentResolver.query(
                         uri,
                         arrayOf(OpenableColumns.DISPLAY_NAME),
                         null,
                         null,
                         null
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) return true
-                    }
-                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+                    )?.use { cursor -> cursor.moveToFirst() } ?: false
                 }
             } catch (_: Exception) {
                 false
@@ -234,12 +243,21 @@ object FileManagerHelper {
             if (rawPath.startsWith("content://")) {
                 rawPath.toUri()
             } else {
-                val file = if (rawPath.startsWith("file://")) {
+                val receivedRoot = receivedRootDir(context)
+                val partialRoot = partialDir(context).canonicalPath
+                val rawFile = if (rawPath.startsWith("file://")) {
                     rawPath.toUri().path?.let { File(it) } ?: return false
                 } else {
                     File(rawPath)
                 }
-                if (!file.exists()) return false
+                val file = NetworkUtils.ensureFileInsideDir(receivedRoot, rawFile)
+                val canonicalFile = file.canonicalPath
+                if (!file.exists() || !file.isFile ||
+                    canonicalFile == partialRoot ||
+                    canonicalFile.startsWith(partialRoot + File.separator)
+                ) {
+                    return false
+                }
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             }
         } catch (e: Exception) {
@@ -261,7 +279,10 @@ object FileManagerHelper {
         }
         return try {
             val chooser = Intent.createChooser(sendIntent, entry.fileName).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
             context.startActivity(chooser)
             true
@@ -280,12 +301,23 @@ object FileManagerHelper {
             return RenameFileResult(false, entry.fileName, null, "File not found on storage")
         }
 
-        val oldExt = entry.fileName.substringAfterLast('.', "")
+        val oldExt = if (!entry.fileName.startsWith(".") && entry.fileName.contains('.')) {
+            entry.fileName.substringAfterLast('.', "")
+        } else {
+            ""
+        }
         val trimmedInput = desiredNewName.trim()
         if (trimmedInput.isBlank()) {
             return RenameFileResult(false, entry.fileName, null, "File name cannot be empty")
         }
-        val withExt = if (!trimmedInput.contains('.') && oldExt.isNotBlank() && !entry.fileName.startsWith(".")) {
+        val inputExt = if (trimmedInput.contains('.') && !trimmedInput.startsWith(".")) {
+            trimmedInput.substringAfterLast('.', "")
+        } else {
+            ""
+        }
+        val hasRealExtension = inputExt.equals(oldExt, ignoreCase = true) ||
+            (inputExt.length in 2..5 && inputExt.all { it.isLetter() })
+        val withExt = if (oldExt.isNotBlank() && !hasRealExtension) {
             "$trimmedInput.$oldExt"
         } else {
             trimmedInput
@@ -297,30 +329,34 @@ object FileManagerHelper {
 
         if (rawPath.startsWith("content://")) {
             val uri = rawPath.toUri()
-            // 1. Try SAF DocumentsContract rename first (custom folder URIs)
-            try {
-                if (DocumentsContract.isDocumentUri(context, uri)) {
+            // 1. SAF DocumentsContract rename (custom folder URIs) — surface real SAF errors instead of swallowing.
+            if (DocumentsContract.isDocumentUri(context, uri)) {
+                return try {
                     val renamedUri = DocumentsContract.renameDocument(
                         context.contentResolver,
                         uri,
                         cleanNewName
                     )
                     if (renamedUri != null) {
-                        return RenameFileResult(true, cleanNewName, renamedUri.toString(), null)
+                        val actualName = queryDisplayName(context, renamedUri) ?: cleanNewName
+                        RenameFileResult(true, actualName, renamedUri.toString(), null)
+                    } else {
+                        RenameFileResult(false, entry.fileName, rawPath, "Storage provider denied rename")
                     }
+                } catch (e: Exception) {
+                    RenameFileResult(false, entry.fileName, rawPath, e.message ?: "Rename failed")
                 }
-            } catch (_: Exception) {
-                // Fall back to MediaStore column update
             }
 
-            // 2. Try MediaStore DISPLAY_NAME update (Downloads/FastShare)
+            // 2. MediaStore DISPLAY_NAME update (Downloads/FastShare etc.)
             return try {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, cleanNewName)
                 }
                 val rows = context.contentResolver.update(uri, values, null, null)
                 if (rows > 0) {
-                    RenameFileResult(true, cleanNewName, uri.toString(), null)
+                    val actualName = queryDisplayName(context, uri) ?: cleanNewName
+                    RenameFileResult(true, actualName, uri.toString(), null)
                 } else {
                     RenameFileResult(false, entry.fileName, rawPath, "Storage provider denied rename")
                 }
@@ -400,14 +436,20 @@ object FileManagerHelper {
      */
     fun findDuplicateSelectedFiles(
         selectedFiles: List<SelectedFileItem>,
-        history: List<TransferHistoryEntity>
+        history: List<TransferHistoryEntity>,
+        direction: String? = null,
+        peerIp: String? = null
     ): List<String> {
         if (selectedFiles.isEmpty()) return emptyList()
         val duplicates = linkedSetOf<String>()
         val seenInSelection = mutableSetOf<String>()
         val completedKeys = history
             .asSequence()
-            .filter { it.status == "DONE" }
+            .filter { entry ->
+                entry.status == "DONE" &&
+                    (direction == null || entry.direction == direction) &&
+                    (peerIp == null || entry.peerIp == peerIp)
+            }
             .map { "${it.fileName.lowercase(Locale.US)}|${it.sizeBytes}" }
             .toSet()
 
@@ -426,17 +468,43 @@ object FileManagerHelper {
             raw.isBlank() -> if (isGujarati) "મૂળ ફાઇલ (મોકલેલ)" else "Original source"
             raw.startsWith("content://com.android.externalstorage") ->
                 if (isGujarati) "કસ્ટમ ફોલ્ડર (SAF)" else "Custom Folder (SAF)"
-            raw.startsWith("content://media/") ->
-                if (isGujarati) "Downloads/FastShare" else "Downloads/FastShare"
+            raw.startsWith("content://media/") -> {
+                val lower = raw.lowercase(Locale.US)
+                when {
+                    lower.contains("/images/") -> if (isGujarati) "Pictures (MediaStore)" else "Pictures (MediaStore)"
+                    lower.contains("/video/") -> if (isGujarati) "Movies (MediaStore)" else "Movies (MediaStore)"
+                    lower.contains("/audio/") -> if (isGujarati) "Music (MediaStore)" else "Music (MediaStore)"
+                    else -> "Downloads/FastShare"
+                }
+            }
             raw.startsWith("content://") ->
                 if (isGujarati) "ડિવાઇસ સ્ટોરેજ (Content URI)" else "Device Storage (Content URI)"
             else -> raw
         }
     }
 
+    private fun queryDisplayName(context: Context, uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
     fun isLowStorageForTransfer(context: Context, requiredBytes: Long): Boolean {
         if (requiredBytes <= 0L) return false
-        val rootDir = receivedRootDir(context)
+        val rootDir = receivedRootDir(context).apply { if (!exists()) mkdirs() }
         return !NetworkUtils.hasSufficientStorage(rootDir, requiredBytes)
     }
 

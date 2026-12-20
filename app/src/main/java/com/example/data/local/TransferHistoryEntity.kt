@@ -4,6 +4,12 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+/**
+ * Transfer history row.
+ * Note: `transferKey` uses a non-unique index because legacy rows from MIGRATION_1_2 contain `''`
+ * and Room's `@Index` annotation cannot express partial unique indexes (`WHERE transferKey != ''`).
+ * Uniqueness for non-empty keys is enforced inside the shared `TransferHistoryRepository` mutex.
+ */
 @Entity(
     tableName = "transfer_history",
     indices = [Index(value = ["transferKey"])]

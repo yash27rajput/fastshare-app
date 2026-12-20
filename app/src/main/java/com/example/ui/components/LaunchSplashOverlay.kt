@@ -226,13 +226,13 @@ fun LaunchSplashOverlay(
                     }
                 }
 
-                // App logo matching the cold-start drawable size (112dp) for seamless handoff
+                // Clean app emblem inside the animated splash halo
                 Image(
-                    painter = painterResource(id = R.drawable.fast_share_logo),
+                    painter = painterResource(id = R.drawable.ic_launcher_foreground),
                     contentDescription = appTitle,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .size(112.dp)
+                        .size(144.dp)
                         .graphicsLayer {
                             val combinedScale = entranceScale.value * logoBreath
                             scaleX = combinedScale

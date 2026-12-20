@@ -50,6 +50,7 @@ import com.example.network.NetworkConnectivityStatus
 import com.example.network.NetworkUtils
 import com.example.service.TransferForegroundService
 import com.example.ui.components.ActiveTransferBanner
+import com.example.ui.components.ConnectivityPromptDialog
 import com.example.ui.components.DeleteFileConfirmDialog
 import com.example.ui.components.FastShareNavigationRail
 import com.example.ui.components.FastShareTopBar
@@ -1391,6 +1392,194 @@ class FastShareUiAndCompatibilityTest {
         } finally {
             receivedDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `single-device lock keeps at most one connected peer and keeps discovery stopped until refresh`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = FastShareViewModel(app)
+        try {
+            vm.addOrSendManualDevice("192.168.1.40", "9090", "1234")
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, vm.nearbyDevices.value.size)
+            assertEquals("192.168.1.40", vm.nearbyDevices.value.first().ipAddress)
+            assertFalse(vm.isScanning.value)
+
+            // Adding/connecting a manual peer replaces rather than accumulating multiple devices
+            vm.addOrSendManualDevice("192.168.1.55", "9090", "5678")
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, vm.nearbyDevices.value.size)
+            assertEquals("192.168.1.55", vm.nearbyDevices.value.first().ipAddress)
+            assertFalse(vm.isScanning.value)
+
+            // Periodic network refresh or tab switch must keep discovery stopped while locked
+            vm.refreshNetworkState(handleReconnect = true)
+            vm.selectTab(ShareTab.SEND)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, vm.nearbyDevices.value.size)
+            assertFalse(vm.isScanning.value)
+
+            // Explicit Refresh unlocks the previous peer
+            vm.rescanNearbyDevices()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(vm.nearbyDevices.value.isEmpty())
+        } finally {
+            val onClearedMethod = androidx.lifecycle.ViewModel::class.java.getDeclaredMethod("onCleared")
+            onClearedMethod.isAccessible = true
+            onClearedMethod.invoke(vm)
+        }
+    }
+
+    @Test
+    fun `connectivity prompt shows only hotspot on receive tab and only wifi on send tab`() {
+        val guStrings = stringsFor(AppLanguage.GUJARATI)
+        val offlineStatus = NetworkConnectivityStatus()
+        val tabState = androidx.compose.runtime.mutableStateOf(ShareTab.RECEIVE)
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = true) {
+                ConnectivityPromptDialog(
+                    connectivityStatus = offlineStatus,
+                    strings = guStrings,
+                    selectedTab = tabState.value,
+                    onEnableWifi = {},
+                    onEnableHotspot = {},
+                    onDismiss = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("prompt_enable_hotspot_button").assertIsDisplayed()
+        assertTrue(
+            composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("prompt_enable_wifi_button"))
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+
+        tabState.value = ShareTab.SEND
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("prompt_enable_wifi_button").assertIsDisplayed()
+        assertTrue(
+            composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("prompt_enable_hotspot_button"))
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+    }
+
+    @Test
+    fun `receive tab shows hotspot-only offline card and shrinks to connected badge when paired`() {
+        val guStrings = stringsFor(AppLanguage.GUJARATI)
+        val peer = NearbyDevice("p1", "Galaxy S24", "192.168.43.8", 9090)
+        val connectedState = androidx.compose.runtime.mutableStateOf(emptyList<NearbyDevice>())
+        val statusState = androidx.compose.runtime.mutableStateOf(NetworkConnectivityStatus())
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = true) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    ReceiveTabContent(
+                        settings = UserSettings(deviceName = "Receiver", language = AppLanguage.GUJARATI),
+                        strings = guStrings,
+                        localIp = statusState.value.localIp,
+                        connectivityStatus = statusState.value,
+                        sessionPin = "4829",
+                        tcpPort = 9090,
+                        httpPort = 8080,
+                        isReceivingActive = true,
+                        sharedFilesCount = 0,
+                        pendingRequest = null,
+                        activeTransfer = null,
+                        onToggleReceiving = {},
+                        onRegeneratePin = {},
+                        onCopyWebUrl = {},
+                        onRespondIncoming = { _, _ -> },
+                        onCancelTransfer = {},
+                        onEnableWifi = {},
+                        onEnableHotspot = {},
+                        connectedDevices = connectedState.value
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("offline_enable_hotspot_button").assertIsDisplayed()
+        assertTrue(
+            composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("offline_enable_wifi_button"))
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+        composeTestRule.onNodeWithTag("toggle_receive_emblem").performScrollTo().assertIsDisplayed()
+
+        // Once connected on Receive, large radar hides and compact connected badge appears
+        statusState.value = NetworkConnectivityStatus(
+            isHotspotActive = true,
+            localIp = "192.168.43.1"
+        )
+        connectedState.value = listOf(peer)
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("receive_connected_badge").assertIsDisplayed()
+        composeTestRule.onNodeWithText("ડિવાઇસ કનેક્ટેડ • Galaxy S24").assertIsDisplayed()
+        assertTrue(
+            composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("toggle_receive_emblem"))
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+    }
+
+    @Test
+    fun `send tab displays compact connected badge when a peer is connected`() {
+        val guStrings = stringsFor(AppLanguage.GUJARATI)
+        val peer = NearbyDevice("p2", "Pixel 9", "192.168.1.44", 9090)
+
+        composeTestRule.setContent {
+            FastShareTheme(darkTheme = false, isGujarati = true) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    SendTabContent(
+                        settings = UserSettings(deviceName = "Sender", language = AppLanguage.GUJARATI),
+                        strings = guStrings,
+                        localIp = "192.168.1.10",
+                        connectivityStatus = NetworkConnectivityStatus(
+                            isWifiEnabled = true,
+                            isWifiConnected = true,
+                            localIp = "192.168.1.10"
+                        ),
+                        httpPort = 8080,
+                        sessionPin = "1234",
+                        isServerActive = true,
+                        selectedFiles = emptyList(),
+                        nearbyDevices = listOf(peer),
+                        isScanning = false,
+                        activeTransfer = null,
+                        onPickFiles = {},
+                        onPickPhotos = {},
+                        onRemoveFile = {},
+                        onClearFiles = {},
+                        onRescanDevices = {},
+                        onOpenManualConnect = {},
+                        onSendToDevice = {},
+                        onCopyWebUrl = {},
+                        onToggleServer = {},
+                        onCancelTransfer = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("device_connected_badge").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("ડિવાઇસ કનેક્ટેડ").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("connect_via_ip_button").assertIsDisplayed()
     }
 }
 

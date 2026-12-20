@@ -175,9 +175,13 @@ class FastShareDatabaseAndSecurityTest {
             v1Db.version = 1
             v1Db.close()
 
-            // Open with Room v3 + MIGRATION_1_2 + MIGRATION_2_3 and verify legacy row is preserved
+            // Open with Room v4 + MIGRATION_1_2 + MIGRATION_2_3 + MIGRATION_3_4 and verify legacy row is preserved
             val migrated = Room.databaseBuilder(context, FastShareDatabase::class.java, dbFile.absolutePath)
-                .addMigrations(FastShareDatabase.MIGRATION_1_2, FastShareDatabase.MIGRATION_2_3)
+                .addMigrations(
+                    FastShareDatabase.MIGRATION_1_2,
+                    FastShareDatabase.MIGRATION_2_3,
+                    FastShareDatabase.MIGRATION_3_4
+                )
                 .allowMainThreadQueries()
                 .build()
             try {
@@ -422,7 +426,7 @@ class FastShareDatabaseAndSecurityTest {
             v2Db.close()
 
             val migrated = Room.databaseBuilder(context, FastShareDatabase::class.java, dbFile.absolutePath)
-                .addMigrations(FastShareDatabase.MIGRATION_2_3)
+                .addMigrations(FastShareDatabase.MIGRATION_2_3, FastShareDatabase.MIGRATION_3_4)
                 .allowMainThreadQueries()
                 .build()
             try {

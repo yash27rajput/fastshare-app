@@ -3,9 +3,6 @@ package com.example.reliability
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 enum class DiagnosticSeverity {
@@ -48,12 +45,12 @@ object FastShareDiagnostics {
 
     private val bearerRegex = Regex("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+")
     private val kvSecretRegex = Regex(
-        "(?i)\\b(pin|token|ticket|secret|password|auth|authorization)\\s*([=:])\\s*([^\\s,;\"'}]+)"
+        "(?i)\\b((?:web|session|auth|access|refresh|download)?_?(?:pin|token|ticket|secret|password|auth|authorization))\\s*([=:])\\s*([^\\s,;\"'}]+)"
     )
     private val jsonSecretRegex = Regex(
-        "(?i)\"(pin|token|ticket|secret|password)\"\\s*:\\s*\"[^\"]*\""
+        "(?i)\"((?:web|session|auth|access|refresh|download)?_?(?:pin|token|ticket|secret|password))\"\\s*:\\s*(?:\"[^\"]*\"|[0-9]+)"
     )
-    private val shaLineRegex = Regex("(?i)SHA256:[0-9a-f]{16,}")
+    private val shaLineRegex = Regex("(?i)SHA256:\\s*[0-9a-f]{16,}")
 
     fun sanitize(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
@@ -97,18 +94,6 @@ object FastShareDiagnostics {
         synchronized(lock) {
             buffer.clear()
             _events.value = emptyList()
-        }
-    }
-
-    fun exportSummaryText(limit: Int = 50): String {
-        val snapshot = synchronized(lock) {
-            buffer.toList().takeLast(limit.coerceIn(1, MAX_EVENTS)).asReversed()
-        }
-        if (snapshot.isEmpty()) return "No diagnostic events recorded."
-        val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
-        return snapshot.joinToString("\n") { ev ->
-            val t = fmt.format(Date(ev.timestamp))
-            "[$t][${ev.severity.name}][${ev.category.name}] ${ev.code}: ${ev.message}"
         }
     }
 }

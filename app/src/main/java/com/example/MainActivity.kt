@@ -64,7 +64,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.data.local.FileManagerHelper
 import com.example.data.local.TransferHistoryEntity
 import com.example.model.AppLanguage
 import com.example.model.ShareTab
@@ -205,6 +204,7 @@ fun FastShareApp(
     val historySortOrder by viewModel.historySortOrder.collectAsStateWithLifecycle()
     val historySearchQuery by viewModel.historySearchQuery.collectAsStateWithLifecycle()
     val storageStatus by viewModel.storageStatus.collectAsStateWithLifecycle()
+    val isLowStorageForSelection by viewModel.isLowStorageForSelection.collectAsStateWithLifecycle()
     val duplicateFileNames by viewModel.duplicateFileNames.collectAsStateWithLifecycle()
     val pausedTransfer by viewModel.pausedTransfer.collectAsStateWithLifecycle()
     val isRouterIsolationLikely by viewModel.isRouterIsolationLikely.collectAsStateWithLifecycle()
@@ -224,15 +224,21 @@ fun FastShareApp(
     var deleteFileTargetEntry by remember { mutableStateOf<TransferHistoryEntity?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Re-check real Wi-Fi / Hotspot state immediately whenever user returns from system settings
+    // Re-check real Wi-Fi / Hotspot state on resume and throttle polling when backgrounded
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshNetworkState(handleReconnect = true)
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.setAppInForeground(true)
+                Lifecycle.Event.ON_RESUME -> viewModel.refreshNetworkState(handleReconnect = true)
+                Lifecycle.Event.ON_STOP -> viewModel.setAppInForeground(false)
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            viewModel.setAppInForeground(false)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     val isSystemDark = isSystemInDarkTheme()
@@ -264,8 +270,16 @@ fun FastShareApp(
         }
     }
     LaunchedEffect(pendingIncoming) {
-        if (pendingIncoming != null && selectedTab != ShareTab.RECEIVE) {
-            viewModel.selectTab(ShareTab.RECEIVE)
+        if (pendingIncoming != null) {
+            viewModel.dismissTransferCompleteSummary()
+            if (selectedTab != ShareTab.RECEIVE) {
+                viewModel.selectTab(ShareTab.RECEIVE)
+            }
+        }
+    }
+    LaunchedEffect(activeTransfer != null) {
+        if (activeTransfer != null) {
+            viewModel.dismissTransferCompleteSummary()
         }
     }
     LaunchedEffect(Unit) {
@@ -488,13 +502,6 @@ fun FastShareApp(
                                     )
 
                                     ShareTab.SEND -> {
-                                        val selectedBytes = remember(selectedFiles) {
-                                            selectedFiles.sumOf { it.sizeBytes.coerceAtLeast(0L) }
-                                        }
-                                        val isLowStorage = remember(selectedBytes, storageStatus) {
-                                            storageStatus.isLowStorage ||
-                                                FileManagerHelper.isLowStorageForTransfer(context, selectedBytes)
-                                        }
                                         SendTabContent(
                                             settings = settings,
                                             strings = strings,
@@ -536,7 +543,7 @@ fun FastShareApp(
                                             onResumeTransfer = viewModel::resumePausedTransfer,
                                             onDiscardPausedTransfer = viewModel::discardPausedTransfer,
                                             duplicateFileNames = duplicateFileNames,
-                                            isLowStorage = isLowStorage,
+                                            isLowStorage = isLowStorageForSelection,
                                             isRouterIsolationLikely = isRouterIsolationLikely
                                         )
                                     }
@@ -621,6 +628,7 @@ fun FastShareApp(
                 ConnectivityPromptDialog(
                     connectivityStatus = connectivityStatus,
                     strings = strings,
+                    selectedTab = selectedTab,
                     onEnableWifi = { NetworkUtils.openWifiEnablePanel(context) },
                     onEnableHotspot = { NetworkUtils.openHotspotSettings(context) },
                     onDismiss = viewModel::dismissConnectivityPrompt

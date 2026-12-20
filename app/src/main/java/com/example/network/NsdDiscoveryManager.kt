@@ -6,9 +6,12 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import com.example.model.NearbyDevice
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.net.Inet4Address
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,6 +22,7 @@ class NsdDiscoveryManager(context: Context) {
     companion object {
         const val SERVICE_TYPE = "_fastshare._tcp."
         private const val SERVICE_PREFIX = "FastShare-"
+        private const val MULTICAST_LOCK_TIMEOUT_MS = 60_000L
     }
 
     private val appContext = context.applicationContext
@@ -26,6 +30,12 @@ class NsdDiscoveryManager(context: Context) {
         appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifiManager: WifiManager? =
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val lockReleaseHandler = Handler(Looper.getMainLooper())
+    private val multicastTimeoutRunnable = Runnable {
+        synchronized(stateLock) {
+            releaseMulticastLock()
+        }
+    }
 
     private val stateLock = Any()
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -57,7 +67,11 @@ class NsdDiscoveryManager(context: Context) {
             val manager = nsdManager ?: return
             if (tcpPort <= 0) return
 
-            val safeServiceName = "$SERVICE_PREFIX${deviceName.take(24).ifBlank { "Device" }}"
+            val asciiSlug = deviceName
+                .filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+                .take(20)
+                .ifBlank { "Device" }
+            val safeServiceName = "$SERVICE_PREFIX$asciiSlug-${tcpPort.coerceIn(1, 65535)}"
             val modelLabel = "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().take(40)
             val serviceInfo = NsdServiceInfo().apply {
                 serviceName = safeServiceName
@@ -156,8 +170,8 @@ class NsdDiscoveryManager(context: Context) {
 
                 override fun onServiceLost(service: NsdServiceInfo) {
                     if (discoveryListener !== this || discoveryGeneration.get() != generation) return
-                    _discoveredDevices.value = _discoveredDevices.value.filterNot {
-                        it.id == service.serviceName
+                    _discoveredDevices.update { current ->
+                        current.filterNot { it.id == service.serviceName }
                     }
                 }
 
@@ -213,9 +227,11 @@ class NsdDiscoveryManager(context: Context) {
         try {
             manager.resolveService(next, object : NsdManager.ResolveListener {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                    isResolving.set(false)
-                    if (discoveryGeneration.get() == expectedGeneration && discoveryListener != null) {
-                        drainResolveQueue(expectedGeneration)
+                    if (discoveryGeneration.get() == expectedGeneration) {
+                        isResolving.set(false)
+                        if (discoveryListener != null) {
+                            drainResolveQueue(expectedGeneration)
+                        }
                     }
                 }
 
@@ -248,20 +264,24 @@ class NsdDiscoveryManager(context: Context) {
                                 turboSupported = turbo,
                                 deviceModel = model
                             )
-                            val updated = _discoveredDevices.value
-                                .filterNot { it.id == device.id || it.ipAddress == device.ipAddress } + device
-                            _discoveredDevices.value = updated
+                            _discoveredDevices.update { current ->
+                                current.filterNot { it.id == device.id || it.ipAddress == device.ipAddress } + device
+                            }
                         }
                     } finally {
-                        isResolving.set(false)
-                        if (discoveryGeneration.get() == expectedGeneration && discoveryListener != null) {
-                            drainResolveQueue(expectedGeneration)
+                        if (discoveryGeneration.get() == expectedGeneration) {
+                            isResolving.set(false)
+                            if (discoveryListener != null) {
+                                drainResolveQueue(expectedGeneration)
+                            }
                         }
                     }
                 }
             })
         } catch (_: Exception) {
-            isResolving.set(false)
+            if (discoveryGeneration.get() == expectedGeneration) {
+                isResolving.set(false)
+            }
         }
     }
 
@@ -297,6 +317,11 @@ class NsdDiscoveryManager(context: Context) {
         releaseMulticastLock()
     }
 
+    fun clearDiscovered() = synchronized(stateLock) {
+        stopDiscoveryLocked()
+        _discoveredDevices.value = emptyList()
+    }
+
     fun restartDiscovery() = synchronized(stateLock) {
         stopDiscoveryLocked()
         _discoveredDevices.value = emptyList()
@@ -315,13 +340,16 @@ class NsdDiscoveryManager(context: Context) {
                     setReferenceCounted(false)
                 }
             }
+            lockReleaseHandler.removeCallbacks(multicastTimeoutRunnable)
             multicastLock?.takeIf { !it.isHeld }?.acquire()
+            lockReleaseHandler.postDelayed(multicastTimeoutRunnable, MULTICAST_LOCK_TIMEOUT_MS)
         } catch (_: Exception) {
         }
     }
 
     private fun releaseMulticastLock() {
         try {
+            lockReleaseHandler.removeCallbacks(multicastTimeoutRunnable)
             multicastLock?.takeIf { it.isHeld }?.release()
         } catch (_: Exception) {
         }

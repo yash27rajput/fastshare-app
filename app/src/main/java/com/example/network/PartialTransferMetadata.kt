@@ -18,7 +18,9 @@ data class PartialTransferMeta(
     val verifiedBytes: Long = 0L,
     val tailOffset: Long = 0L,
     val tailBytes: Long = 0L,
-    val tailSha256: String = ""
+    val tailSha256: String = "",
+    val peerIp: String = "",
+    val senderDeviceId: String = ""
 )
 
 data class TailHashResult(
@@ -56,7 +58,9 @@ object PartialTransferMetadata {
         verifiedBytes: Long = 0L,
         tailOffset: Long = 0L,
         tailBytes: Long = 0L,
-        tailSha256: String = ""
+        tailSha256: String = "",
+        peerIp: String = "",
+        senderDeviceId: String = ""
     ) {
         val parent = metaFile.parentFile
         val tmpFile = if (parent != null) File(parent, "${metaFile.name}.tmp") else null
@@ -76,16 +80,34 @@ object PartialTransferMetadata {
                     put("tailBytes", tailBytes)
                     put("tailSha256", tailSha256)
                 }
+                if (peerIp.isNotBlank()) {
+                    put("peerIp", peerIp)
+                }
+                if (senderDeviceId.isNotBlank()) {
+                    put("senderDeviceId", senderDeviceId)
+                }
             }
-            val payload = json.toString()
+            val payloadBytes = json.toString().toByteArray(StandardCharsets.UTF_8)
             if (tmpFile != null) {
-                tmpFile.writeText(payload, StandardCharsets.UTF_8)
+                java.io.FileOutputStream(tmpFile).use { fos ->
+                    fos.write(payloadBytes)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
                 if (!tmpFile.renameTo(metaFile)) {
-                    metaFile.writeText(payload, StandardCharsets.UTF_8)
+                    java.io.FileOutputStream(metaFile).use { fos ->
+                        fos.write(payloadBytes)
+                        fos.flush()
+                        runCatching { fos.fd.sync() }
+                    }
                     tmpFile.delete()
                 }
             } else {
-                metaFile.writeText(payload, StandardCharsets.UTF_8)
+                java.io.FileOutputStream(metaFile).use { fos ->
+                    fos.write(payloadBytes)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
             }
         } catch (e: Exception) {
             tmpFile?.delete()
@@ -107,6 +129,8 @@ object PartialTransferMetadata {
             val tailOffset = json.optLong("tailOffset", 0L)
             val tailBytes = json.optLong("tailBytes", 0L)
             val tailSha256 = json.optString("tailSha256", "")
+            val peerIp = json.optString("peerIp", "")
+            val senderDeviceId = json.optString("senderDeviceId", "")
             if (transferId.isBlank() || fileName.isBlank() || sizeBytes <= 0L ||
                 prefixBytes <= 0L || prefixSha256.length != 64
             ) {
@@ -122,7 +146,9 @@ object PartialTransferMetadata {
                     verifiedBytes = verifiedBytes,
                     tailOffset = tailOffset,
                     tailBytes = tailBytes,
-                    tailSha256 = tailSha256
+                    tailSha256 = tailSha256,
+                    peerIp = peerIp,
+                    senderDeviceId = senderDeviceId
                 )
             }
         } catch (e: Exception) {
@@ -190,7 +216,9 @@ object PartialTransferMetadata {
         partialDir: File,
         safeId: String,
         expectedFileName: String,
-        expectedSizeBytes: Long
+        expectedSizeBytes: Long,
+        expectedPeerIp: String = "",
+        expectedSenderDeviceId: String = ""
     ): Long {
         val partFile = try {
             partFileFor(partialDir, safeId)
@@ -216,6 +244,20 @@ object PartialTransferMetadata {
         val meta = readMetadata(metaFile) ?: return 0L
         if (meta.fileName != expectedFileName || meta.sizeBytes != expectedSizeBytes) {
             Log.w(TAG, "Partial file identity mismatch for id=$safeId; restarting from byte 0")
+            return 0L
+        }
+        // Reject resume when a different sender IP or stable sender device ID attempts to hijack the partial
+        if (meta.senderDeviceId.isNotBlank() && expectedSenderDeviceId.isNotBlank() &&
+            meta.senderDeviceId != expectedSenderDeviceId
+        ) {
+            Log.w(TAG, "Partial sender device ID mismatch for id=$safeId; restarting from byte 0")
+            return 0L
+        }
+        if (meta.peerIp.isNotBlank() && expectedPeerIp.isNotBlank() &&
+            meta.peerIp != expectedPeerIp &&
+            (meta.senderDeviceId.isBlank() || meta.senderDeviceId != expectedSenderDeviceId)
+        ) {
+            Log.w(TAG, "Partial peer IP mismatch for id=$safeId; restarting from byte 0")
             return 0L
         }
         if (currentLen < meta.prefixBytes) {
@@ -310,16 +352,29 @@ object PartialTransferMetadata {
         var deletedCount = 0
         val cutoff = nowMs - retentionMs
         try {
+            val grouped = mutableMapOf<String, MutableList<File>>()
             partialDir.listFiles()?.forEach { file ->
                 if (!file.isFile) return@forEach
                 val name = file.name
                 if (!name.endsWith(".part") && !name.endsWith(".meta") && !name.endsWith(".meta.tmp")) {
                     return@forEach
                 }
-                val baseId = name.removeSuffix(".tmp").substringBeforeLast('.')
-                if (baseId in activeIds) return@forEach
-                if (file.lastModified() < cutoff) {
-                    if (file.delete()) deletedCount++
+                val baseId = name
+                    .removeSuffix(".meta.tmp")
+                    .removeSuffix(".meta")
+                    .removeSuffix(".part")
+                if (baseId.isBlank() || baseId in activeIds) return@forEach
+                grouped.getOrPut(baseId) { mutableListOf() }.add(file)
+            }
+            grouped.forEach { (baseId, files) ->
+                val metaFile = files.firstOrNull { it.name.endsWith(".meta") }
+                val metaTimestamp = metaFile?.let { readMetadata(it)?.createdAt }?.takeIf { it > 0L }
+                val effectiveTimestamp = metaTimestamp ?: files.maxOfOrNull { it.lastModified() } ?: 0L
+                if (effectiveTimestamp < cutoff) {
+                    files.forEach { file ->
+                        if (file.delete()) deletedCount++
+                    }
+                    Log.d(TAG, "Cleaned abandoned partial id=$baseId")
                 }
             }
         } catch (e: Exception) {

@@ -32,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -311,66 +312,125 @@ fun SendTabContent(
         }
     }
 
-    // Step 2: Choose nearby device (or Use IP)
+    // Step 2: Choose nearby device (or Use IP) — compact once paired
     val step2DevicesSection: @Composable () -> Unit = {
+        val isDeviceConnected = nearbyDevices.isNotEmpty()
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            FastShareCard(modifier = Modifier.testTag("nearby_devices_card")) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            FastShareCard(
+                modifier = Modifier.testTag("nearby_devices_card"),
+                contentPadding = if (isDeviceConnected) 14.dp else 20.dp
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(if (isDeviceConnected) 8.dp else 12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            SectionLabel(text = strings.step2ChooseDevice)
-                            val subtitle = when {
-                                isScanning -> strings.scanningNearby
-                                nearbyDevices.isNotEmpty() -> strings.deviceConnectedStatus
-                                else -> null
+                            if (isDeviceConnected && !isScanning) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = fastShareColors.success.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, fastShareColors.success.copy(alpha = 0.35f)),
+                                    modifier = Modifier.testTag("device_connected_badge")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(fastShareColors.success)
+                                        )
+                                        Text(
+                                            text = strings.deviceConnectedBadge,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = fastShareColors.success,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            } else {
+                                SectionLabel(text = strings.step2ChooseDevice)
+                                if (isScanning) {
+                                    Text(
+                                        text = strings.scanningNearby,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                                    )
+                                }
                             }
-                            if (subtitle != null) {
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (nearbyDevices.isNotEmpty() && !isScanning) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (isDeviceConnected) {
+                                Surface(
+                                    onClick = onOpenManualConnect,
+                                    shape = CircleShape,
+                                    color = fastShareColors.cardHigh,
+                                    border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("connect_via_ip_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = FastShareIcons.AddLink,
+                                            contentDescription = strings.ipShortAction,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "IP",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+
+                            val angle = if (isScanning && !isDeviceConnected) {
+                                val spinTransition = rememberInfiniteTransition(label = "scanSpin")
+                                val animatedAngle by spinTransition.animateFloat(
+                                    initialValue = 0f,
+                                    targetValue = 360f,
+                                    animationSpec = infiniteRepeatable(
+                                        animation = tween(1400, easing = LinearEasing),
+                                        repeatMode = RepeatMode.Restart
+                                    ),
+                                    label = "scanAngle"
+                                )
+                                animatedAngle
+                            } else {
+                                0f
+                            }
+
+                            IconButton(
+                                onClick = onRescanDevices,
+                                modifier = Modifier.testTag("rescan_devices_button")
+                            ) {
+                                Icon(
+                                    imageVector = FastShareIcons.Refresh,
+                                    contentDescription = stringResource(R.string.cd_scan_devices),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.rotate(angle)
                                 )
                             }
-                        }
-
-                        val angle = if (isScanning) {
-                            val spinTransition = rememberInfiniteTransition(label = "scanSpin")
-                            val animatedAngle by spinTransition.animateFloat(
-                                initialValue = 0f,
-                                targetValue = 360f,
-                                animationSpec = infiniteRepeatable(
-                                    animation = tween(1400, easing = LinearEasing),
-                                    repeatMode = RepeatMode.Restart
-                                ),
-                                label = "scanAngle"
-                            )
-                            animatedAngle
-                        } else {
-                            0f
-                        }
-
-                        IconButton(
-                            onClick = onRescanDevices,
-                            modifier = Modifier.testTag("rescan_devices_button")
-                        ) {
-                            Icon(
-                                imageVector = FastShareIcons.Refresh,
-                                contentDescription = stringResource(R.string.cd_scan_devices),
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.rotate(angle)
-                            )
                         }
                     }
 
@@ -410,7 +470,7 @@ fun SendTabContent(
                             )
                         }
                     } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             nearbyDevices.forEach { device ->
                                 val isTrusted = trustedDevices.any { it.equals(device.name, ignoreCase = true) }
                                 NearbyDeviceRow(
@@ -437,31 +497,33 @@ fun SendTabContent(
                         )
                     }
 
-                    // Direct IP connect option
-                    FilledTonalButton(
-                        onClick = onOpenManualConnect,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = fastShareColors.cardHigh,
-                            contentColor = MaterialTheme.colorScheme.onSurface
-                        ),
-                        border = BorderStroke(1.dp, fastShareColors.innerOutline),
-                        contentPadding = PaddingValues(vertical = 11.dp, horizontal = 14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("connect_via_ip_button")
-                    ) {
-                        Icon(
-                            imageVector = FastShareIcons.AddLink,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = strings.ipShortAction,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    if (!isDeviceConnected) {
+                        // Direct IP connect option when scanning or no device paired yet
+                        FilledTonalButton(
+                            onClick = onOpenManualConnect,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = fastShareColors.cardHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            ),
+                            border = BorderStroke(1.dp, fastShareColors.innerOutline),
+                            contentPadding = PaddingValues(vertical = 11.dp, horizontal = 14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("connect_via_ip_button")
+                        ) {
+                            Icon(
+                                imageVector = FastShareIcons.AddLink,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = strings.ipShortAction,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -722,34 +784,34 @@ private fun NearbyDeviceRow(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("send_to_${device.ipAddress}"),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         color = fastShareColors.cardHigh,
         border = BorderStroke(1.dp, fastShareColors.innerOutline)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+                .padding(start = 10.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
-                        .background(fastShareColors.pill),
+                        .background(fastShareColors.success.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = FastShareIcons.Devices,
                         contentDescription = null,
-                        tint = fastShareColors.onPill,
-                        modifier = Modifier.size(20.dp)
+                        tint = fastShareColors.success,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {
@@ -760,11 +822,7 @@ private fun NearbyDeviceRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val baseStatus = if (!device.prefilledPin.isNullOrBlank()) {
-                        strings.pinSavedShort
-                    } else {
-                        strings.deviceReadyShort
-                    }
+                    val baseStatus = strings.deviceReadyShort
                     val statusWithTrust = if (isTrusted) {
                         "${strings.trustedBadge} • $baseStatus"
                     } else {

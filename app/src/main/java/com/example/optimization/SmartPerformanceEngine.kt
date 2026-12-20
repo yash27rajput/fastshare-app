@@ -3,7 +3,7 @@ package com.example.optimization
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.Locale
+import kotlinx.coroutines.flow.update
 
 enum class DevicePerformanceTier {
     LOW_END,
@@ -73,13 +73,16 @@ class SmartPerformanceEngine(
 
     fun currentPlan(): AdaptiveOptimizationPlan = _snapshot.value.plan
 
+    fun cachedCapabilities(): RealDeviceCapabilities = detector.snapshotCurrentCapabilitiesCached()
+
     fun createTransferSessionAdapter(): RealTimeTransferAdapter {
         val snap = refreshNow()
         return RealTimeTransferAdapter(
             detector = detector,
             baselinePlan = snap.plan,
+            turboAllowed = turboEnabled,
             onPlanAdapted = { adaptedPlan ->
-                _snapshot.value = _snapshot.value.copy(plan = adaptedPlan)
+                _snapshot.update { current -> current.copy(plan = adaptedPlan) }
             }
         )
     }
@@ -95,13 +98,15 @@ class SmartPerformanceEngine(
     }
 
     private fun classifyDeviceTier(caps: RealDeviceCapabilities): DevicePerformanceTier {
+        val ramKnown = caps.totalRamBytes > 0L
         val ramGb = caps.totalRamBytes / (1024.0 * 1024.0 * 1024.0)
         val writeSpeed = caps.storageWriteMBps
 
-        if (caps.isLowMemory || ramGb < 3.6 || caps.cpuCores <= 4 || (writeSpeed != null && writeSpeed < 35.0)) {
+        // Account for kernel-reserved RAM: 4 GB devices typically report ~3.5-3.8 GB, 8 GB report ~7.0-7.6 GB
+        if (caps.isLowMemory || (ramKnown && ramGb < 3.2) || caps.cpuCores <= 4 || (writeSpeed != null && writeSpeed < 25.0)) {
             return DevicePerformanceTier.LOW_END
         }
-        if (ramGb >= 7.2 && caps.cpuCores >= 8 && caps.is64Bit && (writeSpeed == null || writeSpeed >= 80.0)) {
+        if ((!ramKnown || ramGb >= 6.8) && caps.cpuCores >= 8 && caps.is64Bit && (writeSpeed == null || writeSpeed >= 65.0)) {
             return DevicePerformanceTier.HIGH_END
         }
         return DevicePerformanceTier.MID_RANGE
@@ -120,7 +125,7 @@ class SmartPerformanceEngine(
         }
 
         if (!autoOptimization) {
-            val chunk = if (turboMode) 256 * 1024 else 64 * 1024
+            val chunk = if (turboMode) 256 * 1024 else 128 * 1024
             return AdaptiveOptimizationPlan(
                 autoEnabled = false,
                 tier = tier,
@@ -128,7 +133,7 @@ class SmartPerformanceEngine(
                 socketBufferBytes = chunk * 2,
                 maxConcurrentTransfers = 1,
                 ioThreads = 1,
-                diskFlushIntervalBytes = 1024 * 1024,
+                diskFlushIntervalBytes = if (turboMode) 4 * 1024 * 1024 else 2 * 1024 * 1024,
                 integrityMode = integrityMode,
                 resumeSupported = true,
                 throttleReason = SafetyThrottleReason.NONE
@@ -137,12 +142,12 @@ class SmartPerformanceEngine(
 
         // Base profile derived strictly from real detected device tier
         var chunkBytes = when (tier) {
-            DevicePerformanceTier.LOW_END -> 64 * 1024
+            DevicePerformanceTier.LOW_END -> 128 * 1024
             DevicePerformanceTier.MID_RANGE -> 256 * 1024
-            DevicePerformanceTier.HIGH_END -> 512 * 1024
+            DevicePerformanceTier.HIGH_END -> 256 * 1024
         }
         var socketBufBytes = when (tier) {
-            DevicePerformanceTier.LOW_END -> 128 * 1024
+            DevicePerformanceTier.LOW_END -> 256 * 1024
             DevicePerformanceTier.MID_RANGE -> 512 * 1024
             DevicePerformanceTier.HIGH_END -> 1024 * 1024
         }
@@ -157,23 +162,24 @@ class SmartPerformanceEngine(
             DevicePerformanceTier.HIGH_END -> 3
         }
         var flushInterval = when (tier) {
-            DevicePerformanceTier.LOW_END -> 512 * 1024
-            DevicePerformanceTier.MID_RANGE -> 2 * 1024 * 1024
-            DevicePerformanceTier.HIGH_END -> 4 * 1024 * 1024
+            DevicePerformanceTier.LOW_END -> 2 * 1024 * 1024
+            DevicePerformanceTier.MID_RANGE -> 4 * 1024 * 1024
+            DevicePerformanceTier.HIGH_END -> 8 * 1024 * 1024
         }
 
-        // Network capacity adaptation using real Wi-Fi link speed / bandwidth
-        val effectiveLinkMbps = caps.wifiLinkSpeedMbps ?: caps.downstreamBandwidthMbps
+        // Only use Wi-Fi / Ethernet metrics to tune local transfers (never cellular downlink speeds on Hotspot)
+        val isLocalLanMetric = caps.networkTypeLabel == "Wi-Fi" || caps.networkTypeLabel == "Ethernet"
+        val effectiveLinkMbps = if (isLocalLanMetric) {
+            caps.wifiLinkSpeedMbps ?: caps.downstreamBandwidthMbps
+        } else {
+            null
+        }
         if (effectiveLinkMbps != null) {
             when {
-                effectiveLinkMbps < 60 -> {
-                    chunkBytes = chunkBytes.coerceAtMost(64 * 1024)
-                    socketBufBytes = socketBufBytes.coerceAtMost(128 * 1024)
-                    maxConcurrent = 1
-                }
-                effectiveLinkMbps < 200 -> {
+                effectiveLinkMbps < 40 -> {
                     chunkBytes = chunkBytes.coerceAtMost(128 * 1024)
                     socketBufBytes = socketBufBytes.coerceAtMost(256 * 1024)
+                    maxConcurrent = 1
                 }
                 effectiveLinkMbps >= 500 && tier == DevicePerformanceTier.HIGH_END && turboMode -> {
                     socketBufBytes = 1024 * 1024
@@ -184,18 +190,18 @@ class SmartPerformanceEngine(
         // Storage I/O adaptation
         var throttleReason = SafetyThrottleReason.NONE
         val writeMBps = caps.storageWriteMBps
-        if (writeMBps != null && writeMBps < 30.0) {
-            chunkBytes = chunkBytes.coerceAtMost(64 * 1024)
-            flushInterval = 512 * 1024
+        if (writeMBps != null && writeMBps < 20.0) {
+            chunkBytes = chunkBytes.coerceAtMost(128 * 1024)
+            flushInterval = 2 * 1024 * 1024
             maxConcurrent = 1
             throttleReason = SafetyThrottleReason.SLOW_STORAGE
         }
 
         // Memory safety adaptation
         val availMb = caps.availableRamBytes / (1024L * 1024L)
-        if (caps.isLowMemory || (availMb in 1..400)) {
-            chunkBytes = chunkBytes.coerceAtMost(64 * 1024)
-            socketBufBytes = socketBufBytes.coerceAtMost(128 * 1024)
+        if (caps.isLowMemory || (availMb in 1..320)) {
+            chunkBytes = chunkBytes.coerceAtMost(128 * 1024)
+            socketBufBytes = socketBufBytes.coerceAtMost(256 * 1024)
             maxConcurrent = 1
             ioThreads = 1
             throttleReason = SafetyThrottleReason.LOW_RAM
@@ -237,29 +243,16 @@ class SmartPerformanceEngine(
             throttleReason = throttleReason
         )
     }
-
-    companion object {
-        fun formatRamGb(bytes: Long): String {
-            if (bytes <= 0L) return "--"
-            val gb = bytes / (1024.0 * 1024.0 * 1024.0)
-            return String.format(Locale.US, "%.1f GB", gb)
-        }
-
-        fun formatMBps(mbps: Double?): String {
-            if (mbps == null || mbps <= 0.0) return "--"
-            return String.format(Locale.US, "%.0f MB/s", mbps)
-        }
-    }
 }
 
 /**
  * Monitors real-time transfer throughput, RAM pressure, storage write latency, and thermal state
- * during an active file transfer. Automatically scales chunk sizes and rolls back to the proven
- * baseline if an optimization step reduces real throughput.
+ * during an active file transfer using cached telemetry so I/O loops never stall on Binder calls.
  */
 class RealTimeTransferAdapter(
     private val detector: DeviceCapabilityDetector,
     private val baselinePlan: AdaptiveOptimizationPlan,
+    private val turboAllowed: Boolean = true,
     private val onPlanAdapted: (AdaptiveOptimizationPlan) -> Unit
 ) {
     private var currentPlan: AdaptiveOptimizationPlan = baselinePlan
@@ -267,6 +260,10 @@ class RealTimeTransferAdapter(
     private var previousWindowBps: Long = 0L
     private var lastWindowBytes: Long = 0L
     private var steppedUpChunk: Boolean = false
+    private var consecutiveSlowWindows: Int = 0
+    private var windowIoMsSum: Long = 0L
+    private var windowChunkCount: Long = 0L
+    private var stepUpCooldownUntilMs: Long = 0L
 
     val activeChunkSizeBytes: Int
         get() = currentPlan.chunkSizeBytes
@@ -276,17 +273,25 @@ class RealTimeTransferAdapter(
 
     fun onChunkTransferred(totalBytesTransferred: Long, chunkIoMs: Long) {
         if (!baselinePlan.autoEnabled) return
+        windowIoMsSum += chunkIoMs.coerceAtLeast(0L)
+        windowChunkCount++
+
         val now = System.currentTimeMillis()
         val elapsedMs = now - lastAdaptTimeMs
-        if (elapsedMs < 600L) return
+        if (elapsedMs < 2_500L) return
+
+        val avgChunkIoMs = if (windowChunkCount > 0L) windowIoMsSum / windowChunkCount else chunkIoMs
+        windowIoMsSum = 0L
+        windowChunkCount = 0L
 
         val deltaBytes = (totalBytesTransferred - lastWindowBytes).coerceAtLeast(0L)
         val windowBps = (deltaBytes * 1000L) / elapsedMs.coerceAtLeast(1L)
         lastAdaptTimeMs = now
         lastWindowBytes = totalBytesTransferred
 
-        val liveCaps = detector.snapshotCurrentCapabilities()
+        val liveCaps = detector.snapshotCurrentCapabilitiesCached(maxAgeMs = 4_000L)
         val availMb = liveCaps.availableRamBytes / (1024L * 1024L)
+        val lowBattery = liveCaps.batteryPercent != null && liveCaps.batteryPercent <= 15 && !liveCaps.isCharging
 
         var nextChunk = currentPlan.chunkSizeBytes
         var nextReason = SafetyThrottleReason.NONE
@@ -296,40 +301,58 @@ class RealTimeTransferAdapter(
                 nextChunk = 64 * 1024
                 nextReason = SafetyThrottleReason.HIGH_TEMPERATURE
                 steppedUpChunk = false
+                consecutiveSlowWindows = 0
+                stepUpCooldownUntilMs = now + 10_000L
             }
 
-            liveCaps.isLowMemory || (availMb in 1..320) -> {
+            liveCaps.isLowMemory || (availMb in 1..280) -> {
                 nextChunk = 64 * 1024
                 nextReason = SafetyThrottleReason.LOW_RAM
                 steppedUpChunk = false
+                consecutiveSlowWindows = 0
+                stepUpCooldownUntilMs = now + 10_000L
             }
 
-            liveCaps.isPowerSaveMode -> {
+            liveCaps.isPowerSaveMode || lowBattery -> {
                 nextChunk = currentPlan.chunkSizeBytes.coerceAtMost(128 * 1024)
                 nextReason = SafetyThrottleReason.BATTERY_SAVER
                 steppedUpChunk = false
+                consecutiveSlowWindows = 0
+                stepUpCooldownUntilMs = now + 10_000L
             }
 
-            chunkIoMs > 120L -> {
-                // Slow disk or congested network cycle: trim chunk size for smooth latency
-                nextChunk = (currentPlan.chunkSizeBytes / 2).coerceAtLeast(64 * 1024)
-                nextReason = SafetyThrottleReason.SLOW_STORAGE
-                steppedUpChunk = false
+            avgChunkIoMs > 500L -> {
+                consecutiveSlowWindows++
+                if (consecutiveSlowWindows >= 2) {
+                    nextChunk = (currentPlan.chunkSizeBytes / 2).coerceAtLeast(128 * 1024)
+                    nextReason = SafetyThrottleReason.SLOW_STORAGE
+                    steppedUpChunk = false
+                    stepUpCooldownUntilMs = now + 10_000L
+                }
             }
 
-            steppedUpChunk && previousWindowBps > 0L && windowBps < (previousWindowBps * 0.80).toLong() -> {
-                // Automatic rollback: speed dropped after step-up, revert safely to baseline
+            steppedUpChunk && previousWindowBps > 0L && windowBps < (previousWindowBps * 0.65).toLong() -> {
+                // Automatic rollback only when step-up causes a sustained throughput drop
                 nextChunk = baselinePlan.chunkSizeBytes
                 nextReason = SafetyThrottleReason.SPEED_ROLLBACK
                 steppedUpChunk = false
+                consecutiveSlowWindows = 0
+                stepUpCooldownUntilMs = now + 15_000L
             }
 
-            previousWindowBps > 0L && windowBps > (previousWindowBps * 1.10).toLong() &&
-                currentPlan.tier != DevicePerformanceTier.LOW_END &&
-                currentPlan.chunkSizeBytes < 512 * 1024 -> {
-                // Healthy link & headroom: cautiously probe higher chunk size
-                nextChunk = (currentPlan.chunkSizeBytes * 2).coerceAtMost(512 * 1024)
-                steppedUpChunk = true
+            else -> {
+                consecutiveSlowWindows = 0
+                val maxAllowedChunk = if (turboAllowed) 512 * 1024 else 128 * 1024
+                if (turboAllowed &&
+                    now >= stepUpCooldownUntilMs &&
+                    previousWindowBps > 0L &&
+                    windowBps > (previousWindowBps * 1.15).toLong() &&
+                    currentPlan.tier != DevicePerformanceTier.LOW_END &&
+                    currentPlan.chunkSizeBytes < maxAllowedChunk
+                ) {
+                    nextChunk = (currentPlan.chunkSizeBytes * 2).coerceAtMost(maxAllowedChunk)
+                    steppedUpChunk = true
+                }
             }
         }
 

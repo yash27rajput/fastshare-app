@@ -39,14 +39,14 @@ interface TransferHistoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entry: TransferHistoryEntity): Long
 
-    @Query("UPDATE transfer_history SET localFilePath = :localFilePath WHERE transferKey = :transferKey")
-    suspend fun updateLocalFilePathByTransferKey(transferKey: String, localFilePath: String)
+    @Query("UPDATE transfer_history SET localFilePath = :localFilePath WHERE transferKey = :transferKey AND transferKey != ''")
+    suspend fun updateLocalFilePathByTransferKey(transferKey: String, localFilePath: String): Int
 
-    @Query("UPDATE transfer_history SET fileName = :fileName, localFilePath = :localFilePath WHERE id = :id")
-    suspend fun updateFileInfoById(id: Long, fileName: String, localFilePath: String?)
+    @Query("UPDATE transfer_history SET fileName = :fileName, localFilePath = :localFilePath, mimeType = :mimeType WHERE id = :id")
+    suspend fun updateFileInfoById(id: Long, fileName: String, localFilePath: String?, mimeType: String): Int
 
     @Query("DELETE FROM transfer_history WHERE id = :id")
-    suspend fun deleteById(id: Long)
+    suspend fun deleteById(id: Long): Int
 
     @Query("DELETE FROM transfer_history")
     suspend fun clearAll()

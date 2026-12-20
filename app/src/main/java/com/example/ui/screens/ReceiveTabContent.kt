@@ -303,6 +303,7 @@ private fun ReceiveHeroCard(
 ) {
     val fastShareColors = LocalFastShareColors.current
     val primaryColor = MaterialTheme.colorScheme.primary
+    val hasConnectedPeer = isReceivingActive && connectedDevices.isNotEmpty()
     val statusSubtext = when {
         !isReceivingActive -> strings.statusPausedShort
         connectedDevices.size == 1 -> "${strings.connectedToDevicePrefix} • ${connectedDevices.first().name}"
@@ -312,11 +313,14 @@ private fun ReceiveHeroCard(
         else -> strings.wifiNotConnectedNotice
     }
 
-    FastShareCard(modifier = Modifier.testTag("ready_to_receive_card")) {
+    FastShareCard(
+        modifier = Modifier.testTag("ready_to_receive_card"),
+        contentPadding = if (hasConnectedPeer) 14.dp else 20.dp
+    ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(22.dp)
+            verticalArrangement = Arrangement.spacedBy(if (hasConnectedPeer) 12.dp else 22.dp)
         ) {
             // Clean device identity header + compact On/Pause pill
             Row(
@@ -407,104 +411,161 @@ private fun ReceiveHeroCard(
                 }
             }
 
-            // Minimalist, airy pulsing radar hero (zero PIN clutter)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Box(
+            if (hasConnectedPeer) {
+                Row(
                     modifier = Modifier
-                        .size(96.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onToggleReceiving)
-                        .testTag("toggle_receive_emblem"),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (isReceivingActive) {
-                        val infiniteTransition = rememberInfiniteTransition(label = "radarPulse")
-                        val pulseScale by infiniteTransition.animateFloat(
-                            initialValue = 0.58f,
-                            targetValue = 1.0f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
-                                repeatMode = RepeatMode.Restart
-                            ),
-                            label = "pulseScale"
-                        )
-                        val pulseAlpha by infiniteTransition.animateFloat(
-                            initialValue = 0.42f,
-                            targetValue = 0f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
-                                repeatMode = RepeatMode.Restart
-                            ),
-                            label = "pulseAlpha"
-                        )
-                        Canvas(modifier = Modifier.matchParentSize()) {
-                            val maxRadius = size.minDimension / 2f
-                            drawCircle(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(
-                                        primaryColor.copy(alpha = 0.20f),
-                                        primaryColor.copy(alpha = 0.05f),
-                                        Color.Transparent
-                                    ),
-                                    radius = maxRadius
-                                ),
-                                radius = maxRadius
+                    Surface(
+                        shape = CircleShape,
+                        color = fastShareColors.success.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, fastShareColors.success.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("receive_connected_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = FastShareIcons.Check,
+                                contentDescription = null,
+                                tint = fastShareColors.success,
+                                modifier = Modifier.size(16.dp)
                             )
-                            drawCircle(
-                                color = primaryColor.copy(alpha = pulseAlpha),
-                                radius = maxRadius * pulseScale,
-                                style = Stroke(width = 2.dp.toPx())
-                            )
-                            drawCircle(
-                                color = primaryColor.copy(alpha = 0.14f),
-                                radius = maxRadius * 0.56f
+                            Text(
+                                text = "${strings.deviceConnectedBadge} • ${connectedDevices.first().name}",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = fastShareColors.success,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .clip(CircleShape)
-                                .background(fastShareColors.cardHigh)
+                    }
+
+                    if (!localIp.isNullOrBlank()) {
+                        Surface(
+                            shape = CircleShape,
+                            color = fastShareColors.cardHigh,
+                            border = BorderStroke(1.dp, fastShareColors.innerOutline)
+                        ) {
+                            Text(
+                                text = localIp,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Minimalist, airy pulsing radar hero (zero PIN clutter)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(96.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onToggleReceiving)
+                            .testTag("toggle_receive_emblem"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isReceivingActive) {
+                            val infiniteTransition = rememberInfiniteTransition(label = "radarPulse")
+                            val pulseScale by infiniteTransition.animateFloat(
+                                initialValue = 0.58f,
+                                targetValue = 1.0f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
+                                    repeatMode = RepeatMode.Restart
+                                ),
+                                label = "pulseScale"
+                            )
+                            val pulseAlpha by infiniteTransition.animateFloat(
+                                initialValue = 0.42f,
+                                targetValue = 0f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
+                                    repeatMode = RepeatMode.Restart
+                                ),
+                                label = "pulseAlpha"
+                            )
+                            Canvas(modifier = Modifier.matchParentSize()) {
+                                val maxRadius = size.minDimension / 2f
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            primaryColor.copy(alpha = 0.20f),
+                                            primaryColor.copy(alpha = 0.05f),
+                                            Color.Transparent
+                                        ),
+                                        radius = maxRadius
+                                    ),
+                                    radius = maxRadius
+                                )
+                                drawCircle(
+                                    color = primaryColor.copy(alpha = pulseAlpha),
+                                    radius = maxRadius * pulseScale,
+                                    style = Stroke(width = 2.dp.toPx())
+                                )
+                                drawCircle(
+                                    color = primaryColor.copy(alpha = 0.14f),
+                                    radius = maxRadius * 0.56f
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(CircleShape)
+                                    .background(fastShareColors.cardHigh)
+                            )
+                        }
+
+                        Icon(
+                            imageVector = FastShareIcons.DownloadForOffline,
+                            contentDescription = stringResource(R.string.cd_receive_ready),
+                            tint = if (isReceivingActive) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(34.dp)
                         )
                     }
 
-                    Icon(
-                        imageVector = FastShareIcons.DownloadForOffline,
-                        contentDescription = stringResource(R.string.cd_receive_ready),
-                        tint = if (isReceivingActive) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(34.dp)
+                    Text(
+                        text = if (isReceivingActive) strings.readyToReceive else strings.receivingPaused,
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center
                     )
-                }
 
-                Text(
-                    text = if (isReceivingActive) strings.readyToReceive else strings.receivingPaused,
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.Center
-                )
-
-                if (isReceivingActive && !localIp.isNullOrBlank()) {
-                    Surface(
-                        shape = CircleShape,
-                        color = fastShareColors.cardHigh,
-                        border = BorderStroke(1.dp, fastShareColors.innerOutline)
-                    ) {
-                        Text(
-                            text = localIp,
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontFamily = MonoFontFamily,
-                                fontWeight = FontWeight.Medium
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                        )
+                    if (isReceivingActive && !localIp.isNullOrBlank()) {
+                        Surface(
+                            shape = CircleShape,
+                            color = fastShareColors.cardHigh,
+                            border = BorderStroke(1.dp, fastShareColors.innerOutline)
+                        ) {
+                            Text(
+                                text = localIp,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -520,18 +581,6 @@ private fun OfflineConnectivityCard(
     onEnableHotspot: () -> Unit
 ) {
     val fastShareColors = LocalFastShareColors.current
-    val showWifi = connectivityStatus.needsWifiPrompt
-    val showHotspot = connectivityStatus.needsHotspotPrompt
-    val cardTitle = when {
-        showWifi && !showHotspot -> strings.wifiOnlyPromptTitle
-        !showWifi && showHotspot -> strings.hotspotOnlyPromptTitle
-        else -> strings.connectivityPromptTitle
-    }
-    val wifiLabel = if (connectivityStatus.isWifiEnabled) {
-        strings.connectWifiAction
-    } else {
-        strings.enableWifiAction
-    }
 
     Surface(
         modifier = Modifier
@@ -558,11 +607,7 @@ private fun OfflineConnectivityCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (!showWifi && showHotspot) {
-                            FastShareIcons.WifiTethering
-                        } else {
-                            FastShareIcons.WifiOff
-                        },
+                        imageVector = FastShareIcons.WifiTethering,
                         contentDescription = null,
                         tint = fastShareColors.onPill,
                         modifier = Modifier.size(20.dp)
@@ -570,73 +615,40 @@ private fun OfflineConnectivityCard(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = cardTitle,
+                        text = strings.hotspotOnlyPromptTitle,
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = strings.wifiNotConnectedNotice,
+                        text = strings.hotspotOnlyPromptBody,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Button(
+                onClick = onEnableHotspot,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("offline_enable_hotspot_button")
             ) {
-                if (showWifi) {
-                    Button(
-                        onClick = onEnableWifi,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("offline_enable_wifi_button")
-                    ) {
-                        Icon(
-                            imageVector = FastShareIcons.Wifi,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text(
-                            text = wifiLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                if (showHotspot) {
-                    FilledTonalButton(
-                        onClick = onEnableHotspot,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = fastShareColors.pill,
-                            contentColor = fastShareColors.onPill
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("offline_enable_hotspot_button")
-                    ) {
-                        Icon(
-                            imageVector = FastShareIcons.WifiTethering,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text(
-                            text = strings.enableHotspotAction,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
+                Icon(
+                    imageVector = FastShareIcons.WifiTethering,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.size(6.dp))
+                Text(
+                    text = strings.enableHotspotAction,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

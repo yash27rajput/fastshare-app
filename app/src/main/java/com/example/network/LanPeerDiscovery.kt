@@ -27,6 +27,7 @@ import java.net.NetworkInterface
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Complementary local-network & Mobile Hotspot peer discovery via lightweight `/info` probing.
@@ -89,15 +90,21 @@ class LanPeerDiscovery(private val context: Context) {
         lastFullScanAtMs = 0L
     }
 
-    suspend fun scanIfNeeded(forceFullScan: Boolean = false) {
+    suspend fun scanIfNeeded(
+        forceFullScan: Boolean = false,
+        stopOnFirstPeer: Boolean = true
+    ) {
         val now = System.currentTimeMillis()
         if (!forceFullScan && now - lastFullScanAtMs < MIN_FULL_SCAN_INTERVAL_MS) {
             return
         }
-        scanNow(forceFullScan = forceFullScan)
+        scanNow(forceFullScan = forceFullScan, stopOnFirstPeer = stopOnFirstPeer)
     }
 
-    suspend fun scanNow(forceFullScan: Boolean = true) = withContext(Dispatchers.IO) {
+    suspend fun scanNow(
+        forceFullScan: Boolean = true,
+        stopOnFirstPeer: Boolean = true
+    ) = withContext(Dispatchers.IO) {
         scanMutex.withLock {
             cancelled = false
             val localPrivateIps = getLocalPrivateLanIps()
@@ -128,15 +135,27 @@ class LanPeerDiscovery(private val context: Context) {
 
                 // Probe priority IPs immediately so Hotspot hosts & known peers appear right away
                 if (priorityIps.isNotEmpty() && !cancelled) {
-                    val priorityHits = probeTargets(priorityIps.toList(), existingByIp)
+                    val priorityHits = probeTargets(
+                        ips = priorityIps.toList(),
+                        existingByIp = existingByIp,
+                        stopOnFirst = stopOnFirstPeer
+                    )
                     priorityHits.forEach { dev -> foundMap[dev.ipAddress] = dev }
                     if (foundMap.isNotEmpty()) {
-                        _discoveredDevices.value = foundMap.values.toList()
+                        _discoveredDevices.value = if (stopOnFirstPeer) {
+                            listOf(foundMap.values.first())
+                        } else {
+                            foundMap.values.toList()
+                        }
+                        if (stopOnFirstPeer) {
+                            lastFullScanAtMs = System.currentTimeMillis()
+                            return@withLock
+                        }
                     }
                 }
 
-                // Sweep the remaining /24 local LAN hosts when doing a full scan (or if no peer found yet)
-                if (!cancelled && (forceFullScan || foundMap.isEmpty())) {
+                // Sweep the remaining /24 local LAN hosts only when no peer was found yet (or multi-peer forced)
+                if (!cancelled && (forceFullScan || foundMap.isEmpty()) && (!stopOnFirstPeer || foundMap.isEmpty())) {
                     lastFullScanAtMs = System.currentTimeMillis()
                     val subnetTargets = linkedSetOf<String>()
                     localPrivateIps.forEach { localIp ->
@@ -148,12 +167,20 @@ class LanPeerDiscovery(private val context: Context) {
                             }
                         }
                     }
-                    val subnetHits = probeTargets(subnetTargets.toList(), existingByIp)
+                    val subnetHits = probeTargets(
+                        ips = subnetTargets.toList(),
+                        existingByIp = existingByIp,
+                        stopOnFirst = stopOnFirstPeer
+                    )
                     subnetHits.forEach { dev -> foundMap[dev.ipAddress] = dev }
                 }
 
                 if (!cancelled) {
-                    _discoveredDevices.value = foundMap.values.toList()
+                    _discoveredDevices.value = if (stopOnFirstPeer && foundMap.isNotEmpty()) {
+                        listOf(foundMap.values.first())
+                    } else {
+                        foundMap.values.toList()
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -169,9 +196,13 @@ class LanPeerDiscovery(private val context: Context) {
      * Quickly re-checks currently known peers + gateway IPs without running a full 254-host sweep.
      * Removes peers that closed Fast Share or disconnected from the Wi-Fi/Hotspot network.
      */
-    suspend fun refreshKnownPeers(extraCandidateIps: List<String> = emptyList()) = withContext(Dispatchers.IO) {
+    suspend fun refreshKnownPeers(
+        extraCandidateIps: List<String> = emptyList(),
+        knownPortsByIp: Map<String, Int> = emptyMap()
+    ) = withContext(Dispatchers.IO) {
         if (scanMutex.isLocked) return@withContext
         scanMutex.withLock {
+            cancelled = false
             val localPrivateIps = getLocalPrivateLanIps()
             if (localPrivateIps.isEmpty()) {
                 _discoveredDevices.value = emptyList()
@@ -192,7 +223,12 @@ class LanPeerDiscovery(private val context: Context) {
             }
             if (targets.isEmpty()) return@withLock
 
-            val hits = probeTargets(targets.toList(), existingByIp)
+            val hits = probeTargets(
+                ips = targets.toList(),
+                existingByIp = existingByIp,
+                knownPortsByIp = knownPortsByIp
+            )
+            if (cancelled) return@withLock
             val hitIps = hits.map { it.ipAddress }.toSet()
             val updated = _discoveredDevices.value
                 .filter { it.ipAddress in hitIps }
@@ -205,18 +241,29 @@ class LanPeerDiscovery(private val context: Context) {
 
     private suspend fun probeTargets(
         ips: List<String>,
-        existingByIp: Map<String, NearbyDevice>
+        existingByIp: Map<String, NearbyDevice>,
+        stopOnFirst: Boolean = false,
+        knownPortsByIp: Map<String, Int> = emptyMap()
     ): List<NearbyDevice> = coroutineScope {
         if (ips.isEmpty()) return@coroutineScope emptyList()
         val semaphore = Semaphore(MAX_CONCURRENT_PROBES)
+        val foundOne = AtomicBoolean(false)
         ips.map { ip ->
             async(Dispatchers.IO) {
-                if (cancelled) return@async null
+                if (cancelled || (stopOnFirst && foundOne.get())) return@async null
                 semaphore.withPermit {
-                    if (cancelled) return@withPermit null
-                    val port = existingByIp[ip]?.httpPort?.takeIf { it in 1..65535 }
+                    if (cancelled || (stopOnFirst && foundOne.get())) return@withPermit null
+                    val preferredPort = knownPortsByIp[ip]?.takeIf { it in 1..65535 }
+                        ?: existingByIp[ip]?.httpPort?.takeIf { it in 1..65535 }
                         ?: LocalShareServer.PREFERRED_HTTP_PORT
-                    probeSingleHost(ip, port)
+                    var hit = probeSingleHost(ip, preferredPort)
+                    if (hit == null && preferredPort != LocalShareServer.PREFERRED_HTTP_PORT && !cancelled) {
+                        hit = probeSingleHost(ip, LocalShareServer.PREFERRED_HTTP_PORT)
+                    }
+                    if (hit != null && stopOnFirst) {
+                        foundOne.set(true)
+                    }
+                    hit
                 }
             }
         }.awaitAll().filterNotNull()

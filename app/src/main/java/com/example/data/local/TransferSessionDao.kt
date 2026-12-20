@@ -16,10 +16,13 @@ interface TransferSessionDao {
     @Query("SELECT * FROM transfer_sessions WHERE status IN ('IN_PROGRESS', 'INTERRUPTED', 'PAUSED') ORDER BY updatedAt DESC")
     suspend fun getResumableSessions(): List<TransferSessionEntity>
 
+    @Query("UPDATE transfer_sessions SET bytesTransferred = :bytesTransferred, updatedAt = :updatedAt WHERE transferId = :transferId")
+    suspend fun updateProgress(transferId: String, bytesTransferred: Long, updatedAt: Long)
+
     @Query("DELETE FROM transfer_sessions WHERE transferId = :transferId")
     suspend fun deleteById(transferId: String)
 
-    @Query("DELETE FROM transfer_sessions WHERE updatedAt < :cutoffTimestamp")
+    @Query("DELETE FROM transfer_sessions WHERE updatedAt < :cutoffTimestamp AND status != 'IN_PROGRESS'")
     suspend fun deleteStaleSessions(cutoffTimestamp: Long)
 
     @Query("DELETE FROM transfer_sessions")

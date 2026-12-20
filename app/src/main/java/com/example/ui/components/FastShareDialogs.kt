@@ -63,6 +63,7 @@ import com.example.model.FastShareStrings
 import com.example.model.FormatUtils
 import com.example.model.NearbyDevice
 import com.example.model.ReceivedTextMessage
+import com.example.model.ShareTab
 import com.example.model.ThemeMode
 import com.example.model.TransferCompleteSummary
 import com.example.model.TransferDirection
@@ -858,23 +859,23 @@ fun ClearHistoryConfirmDialog(
 fun ConnectivityPromptDialog(
     connectivityStatus: NetworkConnectivityStatus,
     strings: FastShareStrings,
+    selectedTab: ShareTab = ShareTab.RECEIVE,
     onEnableWifi: () -> Unit,
     onEnableHotspot: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val fastShareColors = LocalFastShareColors.current
-    val showWifiOption = connectivityStatus.needsWifiPrompt
-    val showHotspotOption = connectivityStatus.needsHotspotPrompt
+    val recommendHotspotOnly = selectedTab == ShareTab.RECEIVE
+    val showWifiOption = !recommendHotspotOnly && connectivityStatus.needsWifiPrompt
+    val showHotspotOption = recommendHotspotOnly && connectivityStatus.needsHotspotPrompt
 
     val promptTitle = when {
-        showWifiOption && !showHotspotOption -> strings.wifiOnlyPromptTitle
-        !showWifiOption && showHotspotOption -> strings.hotspotOnlyPromptTitle
-        else -> strings.connectivityPromptTitle
+        showHotspotOption -> strings.hotspotOnlyPromptTitle
+        else -> strings.wifiOnlyPromptTitle
     }
     val promptBody = when {
-        showWifiOption && !showHotspotOption -> strings.wifiOnlyPromptBody
-        !showWifiOption && showHotspotOption -> strings.hotspotOnlyPromptBody
-        else -> strings.connectivityPromptBody
+        showHotspotOption -> strings.hotspotOnlyPromptBody
+        else -> strings.wifiOnlyPromptBody
     }
     val wifiButtonLabel = if (connectivityStatus.isWifiEnabled) {
         strings.connectWifiAction
@@ -1906,10 +1907,15 @@ fun DeleteFileConfirmDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
+    val messageBody = if (entry.direction.equals("SENT", ignoreCase = true)) {
+        strings.deleteSentFileConfirmMessage
+    } else {
+        strings.deleteFileConfirmMessage
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(strings.deleteFileConfirmTitle) },
-        text = { Text("${entry.fileName}\n\n${strings.deleteFileConfirmMessage}") },
+        text = { Text("${entry.fileName}\n\n$messageBody") },
         confirmButton = {
             Button(
                 onClick = onConfirm,

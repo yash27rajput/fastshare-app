@@ -116,7 +116,9 @@ data class PausedTransferState(
     val totalBytes: Long,
     val pin: String,
     val completedCount: Int,
-    val totalFiles: Int
+    val totalFiles: Int,
+    val batchId: String = "",
+    val isCustomBatch: Boolean = false
 )
 
 data class ReceivedTextMessage(

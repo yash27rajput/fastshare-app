@@ -6,16 +6,21 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import com.example.network.NetworkUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.UUID
 
 data class RealDeviceCapabilities(
     val processorLabel: String,
@@ -54,11 +59,21 @@ class DeviceCapabilityDetector(context: Context) {
     private val powerManager =
         appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
 
+    private data class CachedSnapshot(
+        val capabilities: RealDeviceCapabilities,
+        val capturedAtMs: Long
+    )
+
+    private val benchmarkMutex = Mutex()
+
     @Volatile
     private var cachedStorageWriteMBps: Double? = null
 
     @Volatile
     private var cachedStorageReadMBps: Double? = null
+
+    @Volatile
+    private var cachedSnapshotHolder: CachedSnapshot? = null
 
     private val cachedCpuCores: Int by lazy {
         Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
@@ -75,10 +90,23 @@ class DeviceCapabilityDetector(context: Context) {
     suspend fun detectCapabilities(runStorageBenchmark: Boolean = false): RealDeviceCapabilities =
         withContext(Dispatchers.IO) {
             if (runStorageBenchmark || cachedStorageWriteMBps == null) {
-                measureRealStoragePerformance()
+                benchmarkMutex.withLock {
+                    if (runStorageBenchmark || cachedStorageWriteMBps == null) {
+                        measureRealStoragePerformance()
+                    }
+                }
             }
             snapshotCurrentCapabilities()
         }
+
+    fun snapshotCurrentCapabilitiesCached(maxAgeMs: Long = 4_000L): RealDeviceCapabilities {
+        val now = System.currentTimeMillis()
+        val holder = cachedSnapshotHolder
+        if (holder != null && now - holder.capturedAtMs < maxAgeMs) {
+            return holder.capabilities
+        }
+        return snapshotCurrentCapabilities()
+    }
 
     fun snapshotCurrentCapabilities(): RealDeviceCapabilities {
         val memInfo = ActivityManager.MemoryInfo()
@@ -89,7 +117,7 @@ class DeviceCapabilityDetector(context: Context) {
         val isPowerSave = powerManager?.isPowerSaveMode == true
         val (thermalLabel, isThermallyThrottled) = readRealThermalStatus(batteryTempC)
 
-        return RealDeviceCapabilities(
+        val snapshot = RealDeviceCapabilities(
             processorLabel = cachedProcessorLabel,
             cpuCores = cachedCpuCores,
             primaryAbi = cachedPrimaryAbi,
@@ -113,15 +141,18 @@ class DeviceCapabilityDetector(context: Context) {
             thermalStatusLabel = thermalLabel,
             isThermallyThrottled = isThermallyThrottled
         )
+        cachedSnapshotHolder = CachedSnapshot(snapshot, System.currentTimeMillis())
+        return snapshot
     }
 
     private fun measureRealStoragePerformance() {
         val cacheDir = appContext.cacheDir
-        // Skip benchmark on severely constrained storage (< 64 MB free) to avoid unnecessary I/O wear
-        if (cacheDir.usableSpace in 1L until (64L * 1024L * 1024L)) {
+        val usable = cacheDir.usableSpace
+        // Skip benchmark when storage is unknown/unavailable (<= 0) or severely constrained (< 64 MB)
+        if (usable <= 0L || usable < (64L * 1024L * 1024L)) {
             return
         }
-        val benchFile = File(cacheDir, ".fastshare_io_bench.tmp")
+        val benchFile = File(cacheDir, ".fastshare_io_bench_${UUID.randomUUID().toString().take(8)}.tmp")
         val totalBytes = 512 * 1024 // Lightweight 512 KB sequential I/O probe
         val block = ByteArray(64 * 1024) { idx -> (idx and 0xFF).toByte() }
         try {
@@ -133,13 +164,13 @@ class DeviceCapabilityDetector(context: Context) {
                     written += block.size
                 }
                 fos.flush()
-                try {
-                    fos.fd.sync()
-                } catch (_: Exception) {
-                }
             }
             val writeElapsedSec = ((System.nanoTime() - writeStartNs).coerceAtLeast(1L)) / 1_000_000_000.0
-            cachedStorageWriteMBps = (totalBytes / (1024.0 * 1024.0)) / writeElapsedSec
+            val rawWriteMBps = (totalBytes / (1024.0 * 1024.0)) / writeElapsedSec
+            // Avoid caching suspiciously tiny probe glitches or unbounded RAM-buffered spikes
+            if (rawWriteMBps in 1.0..4_000.0) {
+                cachedStorageWriteMBps = rawWriteMBps
+            }
 
             val readBuf = ByteArray(64 * 1024)
             val readStartNs = System.nanoTime()
@@ -153,7 +184,9 @@ class DeviceCapabilityDetector(context: Context) {
             }
             val readElapsedSec = ((System.nanoTime() - readStartNs).coerceAtLeast(1L)) / 1_000_000_000.0
             if (totalRead > 0L) {
-                cachedStorageReadMBps = (totalRead / (1024.0 * 1024.0)) / readElapsedSec
+                val rawReadMBps = (totalRead / (1024.0 * 1024.0)) / readElapsedSec
+                // Note: 512 KB read often hits page cache; cap unrealistic outlier values
+                cachedStorageReadMBps = rawReadMBps.coerceAtMost(2_500.0)
             }
         } catch (_: Exception) {
             // Keep null if storage is unavailable
@@ -195,10 +228,15 @@ class DeviceCapabilityDetector(context: Context) {
 
     private fun readMaxCpuFreqMhz(): Int? {
         return try {
-            val freqFile = File("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
-            if (!freqFile.canRead()) return null
-            val khz = freqFile.readText().trim().toLongOrNull() ?: return null
-            if (khz > 0L) (khz / 1000L).toInt() else null
+            var maxKhz = 0L
+            val coresToCheck = cachedCpuCores.coerceIn(1, 16)
+            for (core in 0 until coresToCheck) {
+                val freqFile = File("/sys/devices/system/cpu/cpu$core/cpufreq/cpuinfo_max_freq")
+                if (!freqFile.canRead()) continue
+                val khz = runCatching { freqFile.readText().trim().toLongOrNull() }.getOrNull() ?: continue
+                if (khz > maxKhz) maxKhz = khz
+            }
+            if (maxKhz > 0L) (maxKhz / 1000L).toInt() else null
         } catch (_: Exception) {
             null
         }
@@ -213,17 +251,21 @@ class DeviceCapabilityDetector(context: Context) {
 
     @Suppress("DEPRECATION")
     private fun readRealNetworkMetrics(): NetworkMetrics {
-        val cm = connectivityManager ?: return NetworkMetrics("Offline", null, null, null)
-        val activeNetwork = cm.activeNetwork ?: return NetworkMetrics("Offline", null, null, null)
-        val caps = cm.getNetworkCapabilities(activeNetwork)
-            ?: return NetworkMetrics("Offline", null, null, null)
+        val hotspotActive = NetworkUtils.isHotspotActive(appContext)
+        val cm = connectivityManager
+        val activeNetwork = cm?.activeNetwork
+        val caps = activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        if (caps == null) {
+            return NetworkMetrics(if (hotspotActive) "Hotspot" else "Offline", null, null, null)
+        }
 
         val downstreamKbps = caps.linkDownstreamBandwidthKbps
         val downstreamMbps = if (downstreamKbps > 0) (downstreamKbps / 1000).coerceAtLeast(1) else null
 
         val typeLabel = when {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> if (hotspotActive) "Wi-Fi + Hotspot" else "Wi-Fi"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            hotspotActive -> "Hotspot"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
             else -> "Network"
         }
@@ -232,7 +274,11 @@ class DeviceCapabilityDetector(context: Context) {
         var wifiBand: String? = null
         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
             try {
-                val info = wifiManager?.connectionInfo
+                val info: WifiInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (caps.transportInfo as? WifiInfo) ?: wifiManager?.connectionInfo
+                } else {
+                    wifiManager?.connectionInfo
+                }
                 if (info != null) {
                     val speed = info.linkSpeed
                     if (speed > 0) wifiLinkMbps = speed

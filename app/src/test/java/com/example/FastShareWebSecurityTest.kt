@@ -302,14 +302,17 @@ class FastShareWebSecurityTest {
         auth.revokeSession(token)
         assertFalse(auth.validateDownloadTicket(ticket1, "file_a", "192.168.1.55", consume = false))
 
-        // Re-authenticate and verify Range requests are bounded to 8 uses
+        // Re-authenticate and verify Range requests are bounded to MAX_RANGE_TICKET_USES
         val authRes2 = auth.authenticateWebPin("192.168.1.55", "1357", "1357") as PinAuthResult.Success
         val ticket2 = auth.issueDownloadTicket(authRes2.token, "file_b", "192.168.1.55")
         assertNotNull(ticket2)
-        for (i in 1..8) {
+        for (i in 1..WebAuthManager.MAX_RANGE_TICKET_USES) {
             assertTrue("Range hit $i should succeed", auth.validateDownloadTicket(ticket2, "file_b", "192.168.1.55", consume = false))
         }
-        assertFalse("9th range hit must be rejected", auth.validateDownloadTicket(ticket2, "file_b", "192.168.1.55", consume = false))
+        assertFalse(
+            "Range hit beyond MAX_RANGE_TICKET_USES must be rejected",
+            auth.validateDownloadTicket(ticket2, "file_b", "192.168.1.55", consume = false)
+        )
     }
 
     @Test

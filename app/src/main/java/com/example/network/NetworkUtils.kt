@@ -82,15 +82,18 @@ object NetworkUtils {
                 ) {
                     continue
                 }
+                // Prefer Hotspot AP interface only when no client Wi-Fi is up, or keep Wi-Fi wlan0 highest
+                // so devices with both Wi-Fi client and SoftAP enabled advertise their reachable LAN IP predictably.
                 val basePriority = when {
-                    name.startsWith("wlan") || name.startsWith("ap") ||
-                        name.startsWith("swlan") || name.startsWith("softap") ||
-                        name.startsWith("tether") || name.startsWith("wifi-ap") ||
-                        name.startsWith("br") -> 0
-                    name.startsWith("p2p") -> 1
-                    name.startsWith("eth") -> 2
-                    name.startsWith("rndis") || name.startsWith("usb") -> 3
-                    else -> 4
+                    name == "wlan0" -> 0
+                    name.startsWith("ap") || name.startsWith("swlan") ||
+                        name.startsWith("softap") || name.startsWith("tether") ||
+                        name.startsWith("wifi-ap") || name.startsWith("br") -> 1
+                    name.startsWith("wlan") -> 1
+                    name.startsWith("p2p") -> 2
+                    name.startsWith("eth") -> 3
+                    name.startsWith("rndis") || name.startsWith("usb") -> 4
+                    else -> 5
                 }
                 for (addr in iface.inetAddresses.toList()) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
@@ -214,24 +217,26 @@ object NetworkUtils {
 
     /**
      * Verifies whether [dir] has enough usable space for [requiredBytes] plus a safety margin.
+     * Returns false when storage space cannot be determined (usableSpace <= 0L) unless
+     * [allowUnknownSpace] is explicitly enabled.
      */
     fun hasSufficientStorage(
         dir: File,
         requiredBytes: Long,
-        safetyMarginBytes: Long = 16L * 1024L * 1024L
+        safetyMarginBytes: Long = 16L * 1024L * 1024L,
+        allowUnknownSpace: Boolean = false
     ): Boolean {
         if (requiredBytes <= 0L) return true
         return try {
             if (!dir.exists()) dir.mkdirs()
             val usable = dir.usableSpace
             if (usable <= 0L) {
-                // Unknown/virtual filesystem in test environment; allow unless clearly insufficient
-                true
+                allowUnknownSpace
             } else {
                 usable >= requiredBytes + safetyMarginBytes || (requiredBytes < safetyMarginBytes && usable >= requiredBytes)
             }
         } catch (_: Exception) {
-            true
+            allowUnknownSpace
         }
     }
 
@@ -289,13 +294,12 @@ object NetworkUtils {
         if (!customTreeUriString.isNullOrBlank()) {
             var createdUri: Uri? = null
             try {
+                val expectedBytes = sourceFile.length()
                 val treeUri = customTreeUriString.toUri()
                 val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
                     treeUri,
                     DocumentsContract.getTreeDocumentId(treeUri)
                 )
-                // If file already includes an extension, pass exact mime (or octet-stream if unknown)
-                // so SAF keeps the exact filename without appending duplicate extensions.
                 createdUri = DocumentsContract.createDocument(
                     context.contentResolver,
                     parentDocUri,
@@ -305,15 +309,23 @@ object NetworkUtils {
                 if (createdUri != null) {
                     val outStream = context.contentResolver.openOutputStream(createdUri)
                     if (outStream != null) {
+                        var copiedBytes = 0L
                         outStream.use { out ->
                             FileInputStream(sourceFile).use { input ->
-                                input.copyTo(out, bufferSize = 256 * 1024)
+                                copiedBytes = input.copyTo(out, bufferSize = 256 * 1024)
                             }
                             out.flush()
                         }
-                        // Delete temporary app-private copy only after confirmed write
-                        sourceFile.delete()
-                        return createdUri.toString()
+                        if (copiedBytes == expectedBytes) {
+                            // Delete temporary app-private copy only after verified full write
+                            sourceFile.delete()
+                            return createdUri.toString()
+                        } else {
+                            try {
+                                DocumentsContract.deleteDocument(context.contentResolver, createdUri)
+                            } catch (_: Exception) {
+                            }
+                        }
                     } else {
                         try {
                             DocumentsContract.deleteDocument(context.contentResolver, createdUri)
@@ -341,6 +353,11 @@ object NetworkUtils {
         return sourceFile.absolutePath
     }
 
+    /**
+     * Exports received file to Downloads/FastShare via MediaStore on Android 10+ (API 29+).
+     * On Android 9 and older (API < 29), returns null so the file safely remains in app-private
+     * storage (`filesDir/ReceivedFiles`) without requiring broad legacy storage permissions.
+     */
     private fun exportToDownloadsIfSupported(
         context: Context,
         sourceFile: File,
@@ -351,14 +368,18 @@ object NetworkUtils {
         val resolver = context.contentResolver
         var insertedUri: Uri? = null
         return try {
+            val expectedBytes = sourceFile.length()
             val safeName = sanitizeFileName(displayName)
             val resolvedMime = resolveMimeTypeForFileName(safeName, mimeType)
-            val hasExtension = safeName.substringAfterLast('.', "").isNotBlank() && safeName.contains('.')
+            val lastDot = safeName.lastIndexOf('.')
+            val rawExt = if (lastDot > 0) safeName.substring(lastDot + 1).lowercase(Locale.US) else ""
+            // Treat only real file extensions (not numeric year suffixes like "report.2026") as extensions
+            val hasKnownExtension = rawExt.isNotBlank() &&
+                rawExt.any { it.isLetter() } &&
+                MimeTypeMap.getSingleton().hasExtension(rawExt)
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                // When DISPLAY_NAME already includes an extension, omit MIME_TYPE so Android
-                // MediaStore preserves the exact original filename without rewriting or appending extensions.
-                if (!hasExtension) {
+                if (!hasKnownExtension) {
                     put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
                 }
                 put(
@@ -371,15 +392,22 @@ object NetworkUtils {
             insertedUri = uri
             val outStream = resolver.openOutputStream(uri)
                 ?: throw IllegalStateException("Unable to open MediaStore output stream")
+            var copiedBytes = 0L
             outStream.use { out ->
                 FileInputStream(sourceFile).use { input ->
-                    input.copyTo(out, bufferSize = 256 * 1024)
+                    copiedBytes = input.copyTo(out, bufferSize = 256 * 1024)
                 }
                 out.flush()
             }
+            if (copiedBytes != expectedBytes) {
+                throw IllegalStateException("Incomplete MediaStore export ($copiedBytes/$expectedBytes)")
+            }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            val updatedRows = resolver.update(uri, values, null, null)
+            if (updatedRows <= 0) {
+                throw IllegalStateException("Failed finalizing MediaStore pending entry")
+            }
             uri.toString()
         } catch (_: Exception) {
             insertedUri?.let {
@@ -467,16 +495,23 @@ object NetworkUtils {
                 }
             }
             if (sizeBytes <= 0L) {
-                // Compute real byte length if provider omitted metadata size
-                resolver.openInputStream(uri)?.use { input ->
-                    val buf = ByteArray(32 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        total += read
+                // Bounded fallback probe (8 MB max) so providers omitting metadata never stall UI/IO on multi-GB files
+                val maxProbeBytes = 8L * 1024L * 1024L
+                runCatching {
+                    resolver.openInputStream(uri)?.use { input ->
+                        val buf = ByteArray(32 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            total += read
+                            if (total > maxProbeBytes) {
+                                total = 0L
+                                break
+                            }
+                        }
+                        sizeBytes = total
                     }
-                    sizeBytes = total
                 }
             }
             val mimeType = resolveMimeTypeForFileName(finalName, rawMime)
@@ -491,6 +526,11 @@ object NetworkUtils {
         }
     }
 
+    data class FolderResolutionResult(
+        val files: List<SelectedFileItem>,
+        val truncated: Boolean
+    )
+
     /**
      * Traverses a SAF directory tree URI iteratively (cycle-safe and bounded) and returns
      * all regular non-hidden files inside it as [SelectedFileItem]s.
@@ -499,13 +539,20 @@ object NetworkUtils {
         context: Context,
         treeUri: Uri,
         maxFiles: Int = 500
-    ): List<SelectedFileItem> {
+    ): List<SelectedFileItem> = resolveFolderFilesWithStatus(context, treeUri, maxFiles).files
+
+    fun resolveFolderFilesWithStatus(
+        context: Context,
+        treeUri: Uri,
+        maxFiles: Int = 500
+    ): FolderResolutionResult {
         return try {
             val resolver = context.contentResolver
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
             val queue = ArrayDeque<String>()
             val visitedDirs = HashSet<String>()
             val results = mutableListOf<SelectedFileItem>()
+            var truncated = false
             queue.addLast(rootDocId)
 
             val projection = arrayOf(
@@ -515,7 +562,7 @@ object NetworkUtils {
                 DocumentsContract.Document.COLUMN_SIZE
             )
 
-            while (queue.isNotEmpty() && results.size < maxFiles) {
+            while (queue.isNotEmpty() && !truncated) {
                 val currentDirId = queue.removeFirst()
                 if (!visitedDirs.add(currentDirId)) continue
 
@@ -527,7 +574,7 @@ object NetworkUtils {
                         val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
                         val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
 
-                        while (cursor.moveToNext() && results.size < maxFiles) {
+                        while (cursor.moveToNext()) {
                             val childId = if (idIdx >= 0) cursor.getString(idIdx) else continue
                             if (childId.isNullOrBlank()) continue
                             val rawName = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
@@ -541,6 +588,10 @@ object NetworkUtils {
                             }
 
                             if (rawName.startsWith(".")) continue
+                            if (results.size >= maxFiles) {
+                                truncated = true
+                                break
+                            }
                             val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                             val sizeFromCursor = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
                                 cursor.getLong(sizeIdx).coerceAtLeast(0L)
@@ -567,21 +618,29 @@ object NetworkUtils {
                     // Skip unreadable subfolder cleanly
                 }
             }
-            results
+            FolderResolutionResult(files = results, truncated = truncated)
         } catch (_: Exception) {
-            emptyList()
+            FolderResolutionResult(files = emptyList(), truncated = false)
         }
     }
 
     fun isValidIpv4(ip: String): Boolean {
         val parts = ip.trim().split(".")
         if (parts.size != 4) return false
-        return parts.all { part ->
-            if (part.isEmpty() || part.length > 3 || !part.all(Char::isDigit)) return@all false
-            if (part.length > 1 && part.startsWith('0')) return@all false
-            val num = part.toIntOrNull()
-            num != null && num in 0..255
+        val octets = IntArray(4)
+        for (i in 0..3) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || !part.all(Char::isDigit)) return false
+            if (part.length > 1 && part.startsWith('0')) return false
+            val num = part.toIntOrNull() ?: return false
+            if (num !in 0..255) return false
+            octets[i] = num
         }
+        // Reject unspecified (0.0.0.0), limited broadcast (255.255.255.255), and multicast (224.0.0.0-239.255.255.255)
+        if (octets[0] == 0 && octets[1] == 0 && octets[2] == 0 && octets[3] == 0) return false
+        if (octets[0] == 255 && octets[1] == 255 && octets[2] == 255 && octets[3] == 255) return false
+        if (octets[0] in 224..239) return false
+        return true
     }
 
     fun isWifiEnabled(context: Context): Boolean {
