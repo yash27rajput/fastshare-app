@@ -365,7 +365,7 @@ class LocalShareServer(
     }
 
     private suspend fun handleTcpClient(socket: Socket) {
-        val remoteIp = socket.inetAddress?.hostAddress ?: "unknown"
+        val remoteIp = NetworkUtils.normalizeRemoteIp(socket.inetAddress?.hostAddress).ifBlank { "unknown" }
         var fileName = "file"
         var senderName = remoteIp
         var totalBytes = 0L
@@ -733,9 +733,10 @@ class LocalShareServer(
                 val sessionStartBytes = receivedBytes
 
                 transferStartMs = System.currentTimeMillis()
-                var speedWindowStartMs = transferStartMs
-                var speedWindowStartBytes = receivedBytes
-                var smoothedSpeedBps = 0L
+                val speedTracker = TransferSpeedTracker(
+                    startBytes = sessionStartBytes,
+                    warmupMs = TransferSpeedTracker.DEFAULT_WARMUP_MS
+                )
 
                 try {
                 FileOutputStream(tempPart, verifiedOffset > 0L).use { fos ->
@@ -776,27 +777,9 @@ class LocalShareServer(
                         }
 
                         val now = System.currentTimeMillis()
-                        if (now - lastUiUpdate >= 180L || receivedBytes == totalBytes) {
+                        if (now - lastUiUpdate >= 200L || receivedBytes == totalBytes) {
                             lastUiUpdate = now
-                            val elapsedSec = ((now - transferStartMs).coerceAtLeast(1L)) / 1000.0
-                            val avgSpeed = ((receivedBytes - sessionStartBytes).coerceAtLeast(0L) / elapsedSec).toLong()
-                            val windowElapsedMs = now - speedWindowStartMs
-                            val instantSpeed = if (windowElapsedMs >= 200L) {
-                                val windowBytes = (receivedBytes - speedWindowStartBytes).coerceAtLeast(0L)
-                                val bps = ((windowBytes * 1000.0) / windowElapsedMs.toDouble()).toLong()
-                                if (windowElapsedMs >= 1000L) {
-                                    speedWindowStartMs = now
-                                    speedWindowStartBytes = receivedBytes
-                                }
-                                bps
-                            } else {
-                                avgSpeed
-                            }
-                            smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
-                                instantSpeed.coerceAtLeast(avgSpeed)
-                            } else {
-                                ((smoothedSpeedBps * 6L + instantSpeed * 4L) / 10L).coerceAtLeast(1L)
-                            }
+                            val smoothedSpeedBps = speedTracker.update(receivedBytes)
                             _activeReceive.value = ActiveTransferState(
                                 fileName = fileName,
                                 peerName = senderName,
@@ -872,9 +855,7 @@ class LocalShareServer(
                 succeeded = true
                 writeLine(output, "DONE")
 
-                val elapsedSec = ((System.currentTimeMillis() - transferStartMs).coerceAtLeast(1L)) / 1000.0
-                val sessionTransferred = (receivedBytes - sessionStartBytes).coerceAtLeast(0L)
-                val avgSpeed = (sessionTransferred / elapsedSec).toLong()
+                val avgSpeed = speedTracker.finalAverageSpeed(receivedBytes)
                 val protoLabel = buildString {
                     append(if (isTurboMode()) "TCP Auto" else "TCP")
                     if (sha256Enabled) append(" • SHA-256")
@@ -1062,7 +1043,7 @@ class LocalShareServer(
     }
 
     private suspend fun handleHttpClient(socket: Socket) {
-        val remoteIp = socket.inetAddress?.hostAddress ?: "Browser"
+        val remoteIp = NetworkUtils.normalizeRemoteIp(socket.inetAddress?.hostAddress).ifBlank { "Browser" }
         if (!httpClientGate.tryAcquire()) {
             try {
                 socket.soTimeout = 3_000
@@ -1499,6 +1480,7 @@ class LocalShareServer(
         }
 
         val startMs = System.currentTimeMillis()
+        var downloadSpeedTracker: TransferSpeedTracker? = null
         var sentBytes = 0L
         var lastUi = 0L
         activeSockets.add(socket)
@@ -1522,6 +1504,11 @@ class LocalShareServer(
                 }
 
                 output.write(header.toByteArray(StandardCharsets.UTF_8))
+                val localDownloadSpeedTracker = TransferSpeedTracker(
+                    startBytes = 0L,
+                    warmupMs = TransferSpeedTracker.DEFAULT_SEND_WARMUP_MS
+                )
+                downloadSpeedTracker = localDownloadSpeedTracker
                 val downloadBufCeiling = if (adapter.activePlan.tier == DevicePerformanceTier.LOW_END) {
                     128 * 1024
                 } else {
@@ -1544,16 +1531,16 @@ class LocalShareServer(
                     adapter.onChunkTransferred(sentBytes, System.currentTimeMillis() - ioStart)
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUi >= 180L || remaining == 0L) {
+                    if (now - lastUi >= 200L || remaining == 0L) {
                         lastUi = now
-                        val sec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
+                        val currentSpeed = localDownloadSpeedTracker.update(sentBytes)
                         _activeWebSend.value = ActiveTransferState(
                             fileName = safeDisplayName,
                             peerName = "Web ($remoteIp)",
                             direction = TransferDirection.SENT,
                             transferredBytes = startByte + sentBytes,
                             totalBytes = totalSize.coerceAtLeast(startByte + sentBytes),
-                            speedBytesPerSec = (sentBytes / sec).toLong(),
+                            speedBytesPerSec = currentSpeed,
                             isTurbo = isTurboMode(),
                             chunkSizeKb = adapter.activePlan.chunkSizeKb,
                             integrityLabel = "Web"
@@ -1565,12 +1552,11 @@ class LocalShareServer(
 
             val reachedEndOfFile = !isPartial || (totalSize > 0L && startByte + sentBytes >= totalSize)
             if (sentBytes > 0L && (contentLength < 0L || sentBytes >= contentLength) && reachedEndOfFile) {
-                val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
                 val reportedSize = if (totalSize > 0L) totalSize else sentBytes
                 val completedEntity = TransferHistoryEntity(
                     fileName = safeDisplayName,
                     sizeBytes = reportedSize,
-                    speedBytesPerSec = (sentBytes / sec).toLong(),
+                    speedBytesPerSec = downloadSpeedTracker?.finalAverageSpeed(sentBytes) ?: 0L,
                     direction = TransferDirection.SENT.name,
                     status = TransferStatus.DONE.name,
                     peerName = "Web ($remoteIp)",
@@ -1689,9 +1675,10 @@ class LocalShareServer(
         var completed = false
         val startMs = System.currentTimeMillis()
         var lastUi = 0L
-        var speedWindowStartMs = startMs
-        var speedWindowStartBytes = 0L
-        var smoothedSpeedBps = 0L
+        val uploadSpeedTracker = TransferSpeedTracker(
+            startBytes = 0L,
+            warmupMs = TransferSpeedTracker.DEFAULT_WARMUP_MS
+        )
 
         try {
             FileOutputStream(tempFile).use { fos ->
@@ -1706,27 +1693,9 @@ class LocalShareServer(
                     adapter.onChunkTransferred(received, System.currentTimeMillis() - ioStart)
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUi >= 180L || received == contentLength) {
+                    if (now - lastUi >= 200L || received == contentLength) {
                         lastUi = now
-                        val sec = ((now - startMs).coerceAtLeast(1L)) / 1000.0
-                        val avgSpeed = (received / sec).toLong()
-                        val windowElapsedMs = now - speedWindowStartMs
-                        val instantSpeed = if (windowElapsedMs >= 200L) {
-                            val windowBytes = (received - speedWindowStartBytes).coerceAtLeast(0L)
-                            val bps = ((windowBytes * 1000.0) / windowElapsedMs.toDouble()).toLong()
-                            if (windowElapsedMs >= 1000L) {
-                                speedWindowStartMs = now
-                                speedWindowStartBytes = received
-                            }
-                            bps
-                        } else {
-                            avgSpeed
-                        }
-                        smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
-                            instantSpeed.coerceAtLeast(avgSpeed)
-                        } else {
-                            ((smoothedSpeedBps * 6L + instantSpeed * 4L) / 10L).coerceAtLeast(1L)
-                        }
+                        val smoothedSpeedBps = uploadSpeedTracker.update(received)
                         _activeReceive.value = ActiveTransferState(
                             fileName = fileName,
                             peerName = senderName,
@@ -1750,12 +1719,11 @@ class LocalShareServer(
                     tempFile.delete()
                 }
                 completed = true
-                val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
                 val transferKey = "web-up:$uploadId"
                 val completedEntity = TransferHistoryEntity(
                     fileName = fileName,
                     sizeBytes = received,
-                    speedBytesPerSec = (received / sec).toLong(),
+                    speedBytesPerSec = uploadSpeedTracker.finalAverageSpeed(received),
                     direction = TransferDirection.RECEIVED.name,
                     status = TransferStatus.DONE.name,
                     peerName = senderName,

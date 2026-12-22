@@ -50,6 +50,7 @@ import com.example.reliability.FastShareDiagnostics
 import com.example.service.TransferFeedbackHelper
 import com.example.service.TransferForegroundService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
@@ -64,6 +65,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -380,12 +382,30 @@ class FastShareViewModel @JvmOverloads constructor(
     val httpPort: StateFlow<Int> = shareServer.httpPort
     val pendingIncomingRequest: StateFlow<IncomingTransferRequest?> = shareServer.pendingRequest
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     val activeTransfer: StateFlow<ActiveTransferState?> = combine(
         shareServer.activeReceive,
         shareServer.activeWebSend,
         _activeSend
     ) { receive, webSend, send ->
         send ?: webSend ?: receive
+    }.transformLatest { state ->
+        emit(state)
+        if (state != null && state.speedBytesPerSec > 0L && state.transferredBytes < state.totalBytes) {
+            val baseSpeed = state.speedBytesPerSec
+            var stalledMs = 0L
+            while (stalledMs < 12_000L) {
+                val waitStep = if (stalledMs == 0L) 3_000L else 1_000L
+                delay(waitStep)
+                stalledMs += waitStep
+                val decayed = if (stalledMs >= 12_000L) {
+                    0L
+                } else {
+                    ((baseSpeed * 2_500L) / stalledMs).coerceAtLeast(1L)
+                }
+                emit(state.copy(speedBytesPerSec = decayed))
+            }
+        }
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -564,7 +584,8 @@ class FastShareViewModel @JvmOverloads constructor(
                             deviceName = deviceName.ifBlank { settingsRepository.getDefaultDeviceName() },
                             tcpPort = tcpPort.value,
                             httpPort = httpPort.value,
-                            turboEnabled = turboMode
+                            turboEnabled = turboMode,
+                            localIpv4 = _localIp.value ?: NetworkUtils.getLocalIpv4Address()
                         )
                     }
                 }
@@ -727,7 +748,8 @@ class FastShareViewModel @JvmOverloads constructor(
                 deviceName = currentSettings.deviceName.ifBlank { settingsRepository.getDefaultDeviceName() },
                 tcpPort = tcp,
                 httpPort = http,
-                turboEnabled = currentSettings.turboMode
+                turboEnabled = currentSettings.turboMode,
+                localIpv4 = _localIp.value ?: NetworkUtils.getLocalIpv4Address()
             )
         }
     }
@@ -775,7 +797,8 @@ class FastShareViewModel @JvmOverloads constructor(
                                     },
                                     tcpPort = tcpPort.value,
                                     httpPort = httpPort.value,
-                                    turboEnabled = currentSettings.turboMode
+                                    turboEnabled = currentSettings.turboMode,
+                                    localIpv4 = ip ?: NetworkUtils.getLocalIpv4Address()
                                 )
                             }
                         }
@@ -1686,16 +1709,18 @@ class FastShareViewModel @JvmOverloads constructor(
         lanList: List<NearbyDevice>,
         manualList: List<NearbyDevice>
     ): NearbyDevice? {
+        val validNsd = nsdList.filter { NetworkUtils.isValidIpv4(it.ipAddress) }
+        val validLan = lanList.filter { NetworkUtils.isValidIpv4(it.ipAddress) }
         if (manualList.isNotEmpty()) {
             val manual = manualList.first()
             return mergeSinglePeerMetadata(
                 base = manual,
-                nsd = nsdList.firstOrNull { it.ipAddress == manual.ipAddress },
-                lan = lanList.firstOrNull { it.ipAddress == manual.ipAddress }
+                nsd = validNsd.firstOrNull { it.ipAddress == manual.ipAddress },
+                lan = validLan.firstOrNull { it.ipAddress == manual.ipAddress }
             )
         }
-        val firstLan = lanList.firstOrNull()
-        val firstNsd = nsdList.firstOrNull()
+        val firstLan = validLan.firstOrNull()
+        val firstNsd = validNsd.firstOrNull()
         return when {
             firstNsd != null && firstLan != null && firstNsd.ipAddress == firstLan.ipAddress ->
                 mergeSinglePeerMetadata(firstNsd, firstNsd, firstLan)

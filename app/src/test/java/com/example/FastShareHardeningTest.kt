@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.net.nsd.NsdServiceInfo
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.FastShareDatabase
@@ -14,14 +15,21 @@ import com.example.data.repository.SettingsRepository
 import com.example.model.AppLanguage
 import com.example.model.SelectedFileItem
 import com.example.model.TransferDirection
+import com.example.model.TransferStatus
+import com.example.network.LocalShareClient
 import com.example.network.NetworkUtils
+import com.example.network.NsdDiscoveryManager
 import com.example.network.PartialTransferMetadata
 import com.example.network.PinAuthResult
 import com.example.network.RequestBucket
+import com.example.network.TransferSpeedTracker
 import com.example.network.WebAuthManager
+import com.example.optimization.DeviceCapabilityDetector
+import com.example.optimization.SmartPerformanceEngine
 import com.example.reliability.DiagnosticCategory
 import com.example.reliability.DiagnosticSeverity
 import com.example.reliability.FastShareDiagnostics
+import java.net.InetAddress
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -452,5 +460,110 @@ class FastShareHardeningTest {
         assertFalse(logged.contains("0123456789abcdef0123456789abcdef"))
         assertTrue(logged.contains("[REDACTED]"))
         FastShareDiagnostics.clear()
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun `nsdDiscoveryManager rejects link-local IPv6 and falls back to TXT IPv4`() {
+        val manager = NsdDiscoveryManager(context)
+        try {
+            val ipv6Addr = InetAddress.getByName("fe80::b473:f3ff:fe61:1600")
+            val ipv6OnlyInfo = NsdServiceInfo().apply {
+                serviceName = "FastShare-realme6-9090"
+                serviceType = NsdDiscoveryManager.SERVICE_TYPE
+                port = 9090
+                host = ipv6Addr
+            }
+            assertNull(manager.extractPreferredIpv4(ipv6OnlyInfo))
+
+            val ipv6WithTxtFallback = NsdServiceInfo().apply {
+                serviceName = "FastShare-realme6-9090"
+                serviceType = NsdDiscoveryManager.SERVICE_TYPE
+                port = 9090
+                host = ipv6Addr
+                setAttribute("ip", "192.168.43.1")
+            }
+            assertEquals("192.168.43.1", manager.extractPreferredIpv4(ipv6WithTxtFallback))
+
+            val ipv4Info = NsdServiceInfo().apply {
+                serviceName = "FastShare-realme6-9090"
+                serviceType = NsdDiscoveryManager.SERVICE_TYPE
+                port = 9090
+                host = InetAddress.getByName("192.168.1.44")
+            }
+            assertEquals("192.168.1.44", manager.extractPreferredIpv4(ipv4Info))
+        } finally {
+            manager.release()
+        }
+    }
+
+    @Test
+    fun `networkUtils normalizes remote IPs and localShareClient fails fast on link-local IPv6`() = runBlocking {
+        assertEquals("192.168.43.5", NetworkUtils.normalizeRemoteIp("::ffff:192.168.43.5"))
+        assertEquals("fe80::b473:f3ff:fe61:1600", NetworkUtils.normalizeRemoteIp("fe80::b473:f3ff:fe61:1600%wlan0"))
+        assertTrue(NetworkUtils.isLinkLocalIpv6("fe80::b473:f3ff:fe61:1600"))
+        assertFalse(NetworkUtils.isLinkLocalIpv6("192.168.43.5"))
+
+        val engine = SmartPerformanceEngine(DeviceCapabilityDetector(context))
+        val client = LocalShareClient(context = context, performanceEngine = engine, retryBaseDelayMs = 1L)
+        val tmpFile = File(context.cacheDir, "ipv6_guard_${System.nanoTime()}.bin").apply { writeBytes(ByteArray(32)) }
+        try {
+            val result = client.sendFile(
+                file = SelectedFileItem(Uri.fromFile(tmpFile), tmpFile.name, tmpFile.length(), "application/octet-stream"),
+                targetIp = "fe80::b473:f3ff:fe61:1600",
+                targetPort = 9090,
+                targetName = "realme 6",
+                pin = "",
+                senderName = "Test",
+                turboMode = true,
+                onProgress = {}
+            )
+            assertEquals(TransferStatus.FAILED, result.status)
+            assertTrue(result.errorReason.orEmpty().contains("IPv6 link-local"))
+        } finally {
+            tmpFile.delete()
+        }
+    }
+
+    @Test
+    fun `transferSpeedTracker suppresses warmup bursts, tracks real drops, and computes exact final average`() {
+        var nowMs = 1_000L
+        val mb = 1024L * 1024L
+        val tracker = TransferSpeedTracker(
+            startBytes = 100L * mb, // simulate resumed transfer
+            warmupMs = 800L,
+            windowMs = 4_000L,
+            minSampleIntervalMs = 200L,
+            clockMs = { nowMs }
+        )
+
+        // Fake initial kernel-buffer burst of 32 MB in 200 ms must stay suppressed during warm-up
+        nowMs = 1_200L
+        assertEquals(0L, tracker.update(132L * mb))
+        nowMs = 1_500L
+        assertEquals(0L, tracker.update(135L * mb))
+
+        // Steady 10 MB/s for 6 seconds after initial fill
+        var bytes = 135L * mb
+        for (i in 1..12) {
+            nowMs += 500L
+            bytes += 5L * mb
+            tracker.update(bytes)
+        }
+        val steadySpeed = tracker.update(bytes)
+        assertTrue("Expected ~10 MB/s steady speed, got $steadySpeed", steadySpeed in (8L * mb)..(13L * mb))
+
+        // Real slowdown to 2 MB/s for 5 seconds must drop speed promptly (no stale high speed!)
+        for (i in 1..10) {
+            nowMs += 500L
+            bytes += 1L * mb
+            tracker.update(bytes)
+        }
+        val slowedSpeed = tracker.update(bytes)
+        assertTrue("Expected slowed speed near 2 MB/s, got $slowedSpeed", slowedSpeed < 4L * mb)
+
+        // Final average equals exact session bytes / exact monotonic duration
+        val expectedFinal = (((bytes - 100L * mb) * 1000.0) / (nowMs - 1_000L).toDouble()).toLong()
+        assertEquals(expectedFinal, tracker.finalAverageSpeed(bytes))
     }
 }

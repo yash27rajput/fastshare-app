@@ -72,7 +72,8 @@ class LocalShareClient(
             "Permission denied for selected file",
             "Invalid resume offset from receiver",
             "Selected file changed or could not resume",
-            "Selected file ended before the expected size"
+            "Selected file ended before the expected size",
+            "IPv6 link-local address is not supported — tap Refresh to reconnect over IPv4"
         )
 
         fun buildStableTransferId(
@@ -456,11 +457,24 @@ class LocalShareClient(
         var sentBytes = 0L
         var resumeOffset = 0L
         var transferStartMs = System.currentTimeMillis()
+        var speedTracker: TransferSpeedTracker? = null
+
+        val normalizedTargetIp = NetworkUtils.normalizeRemoteIp(targetIp)
+        if (NetworkUtils.isLinkLocalIpv6(normalizedTargetIp)) {
+            try { socket.close() } catch (_: Exception) {}
+            return SendFileResult(
+                status = TransferStatus.FAILED,
+                bytesTransferred = 0L,
+                speedBytesPerSec = 0L,
+                errorReason = "IPv6 link-local address is not supported — tap Refresh to reconnect over IPv4",
+                transferId = transferId
+            )
+        }
 
         try {
             socket.tcpNoDelay = true
             socket.sendBufferSize = initialPlan.socketBufferBytes
-            socket.connect(InetSocketAddress(targetIp, targetPort), CONNECT_TIMEOUT_MS)
+            socket.connect(InetSocketAddress(normalizedTargetIp, targetPort), CONNECT_TIMEOUT_MS)
             // Wait long enough for receiver's 60s manual approval prompt before timing out
             socket.soTimeout = HANDSHAKE_APPROVAL_READ_TIMEOUT_MS
 
@@ -631,9 +645,11 @@ class LocalShareClient(
                 }
 
                 transferStartMs = System.currentTimeMillis()
-                var speedWindowStartMs = transferStartMs
-                var speedWindowStartBytes = sentBytes
-                var smoothedSpeedBps = 0L
+                val localSpeedTracker = TransferSpeedTracker(
+                    startBytes = sentBytes,
+                    warmupMs = TransferSpeedTracker.DEFAULT_SEND_WARMUP_MS
+                )
+                speedTracker = localSpeedTracker
 
                 while (sentBytes < file.sizeBytes) {
                     if (pausedByUser) {
@@ -680,28 +696,9 @@ class LocalShareClient(
                     adapter.onChunkTransferred(sentBytes - resumeOffset, ioDurationMs)
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUiUpdate >= 180L || sentBytes >= file.sizeBytes) {
+                    if (now - lastUiUpdate >= 200L || sentBytes >= file.sizeBytes) {
                         lastUiUpdate = now
-                        val windowElapsedMs = now - speedWindowStartMs
-                        val sessionElapsedSec = ((now - transferStartMs).coerceAtLeast(1L)) / 1000.0
-                        val sessionBytes = (sentBytes - resumeOffset).coerceAtLeast(0L)
-                        val avgSpeedBps = (sessionBytes / sessionElapsedSec).toLong()
-                        val instantSpeedBps = if (windowElapsedMs >= 200L) {
-                            val windowBytes = (sentBytes - speedWindowStartBytes).coerceAtLeast(0L)
-                            val bps = ((windowBytes * 1000.0) / windowElapsedMs.toDouble()).toLong()
-                            if (windowElapsedMs >= 1000L) {
-                                speedWindowStartMs = now
-                                speedWindowStartBytes = sentBytes
-                            }
-                            bps
-                        } else {
-                            avgSpeedBps
-                        }
-                        smoothedSpeedBps = if (smoothedSpeedBps <= 0L) {
-                            instantSpeedBps.coerceAtLeast(avgSpeedBps)
-                        } else {
-                            ((smoothedSpeedBps * 6L + instantSpeedBps * 4L) / 10L).coerceAtLeast(1L)
-                        }
+                        val smoothedSpeedBps = localSpeedTracker.update(sentBytes)
                         onProgress(
                             ActiveTransferState(
                                 fileName = file.displayName,
@@ -744,9 +741,7 @@ class LocalShareClient(
                 )
             }
 
-            val elapsedSec = ((System.currentTimeMillis() - transferStartMs).coerceAtLeast(1L)) / 1000.0
-            val effectiveBytes = (sentBytes - resumeOffset).coerceAtLeast(0L)
-            val finalSpeed = (effectiveBytes / elapsedSec).toLong()
+            val finalSpeed = speedTracker?.finalAverageSpeed(sentBytes) ?: 0L
             onProgress(
                 ActiveTransferState(
                     fileName = file.displayName,
@@ -782,7 +777,7 @@ class LocalShareClient(
                 e is SocketTimeoutException ->
                     "Connection timed out (peer may be on an isolated hotspot or different subnet)"
                 e is ConnectException ->
-                    "Peer refused connection (ensure Fast Share Receive is open on $targetIp)"
+                    "Peer refused connection (ensure Fast Share Receive is open on $normalizedTargetIp)"
                 else -> e.message ?: "Connection failed"
             }
             val exitStatus = when {

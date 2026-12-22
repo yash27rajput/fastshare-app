@@ -60,7 +60,8 @@ class NsdDiscoveryManager(context: Context) {
         deviceName: String,
         tcpPort: Int,
         httpPort: Int,
-        turboEnabled: Boolean
+        turboEnabled: Boolean,
+        localIpv4: String? = NetworkUtils.getLocalIpv4Address()
     ) {
         synchronized(stateLock) {
             unregisterServiceLocked()
@@ -73,6 +74,8 @@ class NsdDiscoveryManager(context: Context) {
                 .ifBlank { "Device" }
             val safeServiceName = "$SERVICE_PREFIX$asciiSlug-${tcpPort.coerceIn(1, 65535)}"
             val modelLabel = "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().take(40)
+            val advertisedIp = localIpv4?.let { NetworkUtils.normalizeRemoteIp(it) }
+                ?.takeIf { NetworkUtils.isValidIpv4(it) && it != "127.0.0.1" }
             val serviceInfo = NsdServiceInfo().apply {
                 serviceName = safeServiceName
                 serviceType = SERVICE_TYPE
@@ -81,6 +84,9 @@ class NsdDiscoveryManager(context: Context) {
                     setAttribute("name", deviceName.take(32))
                     setAttribute("http", httpPort.toString())
                     setAttribute("turbo", if (turboEnabled) "1" else "0")
+                    if (advertisedIp != null) {
+                        setAttribute("ip", advertisedIp)
+                    }
                     if (modelLabel.isNotBlank()) {
                         setAttribute("model", modelLabel)
                     }
@@ -241,6 +247,7 @@ class NsdDiscoveryManager(context: Context) {
                         val hostIp = extractPreferredIpv4(serviceInfo)
                         val localIps = NetworkUtils.getAllLocalIpv4Addresses()
                         if (!hostIp.isNullOrBlank() &&
+                            NetworkUtils.isValidIpv4(hostIp) &&
                             hostIp !in localIps &&
                             serviceInfo.serviceName != registeredServiceName &&
                             serviceInfo.port > 0
@@ -286,14 +293,30 @@ class NsdDiscoveryManager(context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun extractPreferredIpv4(serviceInfo: NsdServiceInfo): String? {
+    internal fun extractPreferredIpv4(serviceInfo: NsdServiceInfo): String? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val v4 = serviceInfo.hostAddresses
-                .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                .firstOrNull { addr ->
+                    addr is Inet4Address &&
+                        !addr.isLoopbackAddress &&
+                        NetworkUtils.isValidIpv4(addr.hostAddress.orEmpty())
+                }
                 ?.hostAddress
             if (!v4.isNullOrBlank()) return v4
         }
-        return serviceInfo.host?.hostAddress
+        val legacyHost = serviceInfo.host
+        if (legacyHost is Inet4Address && !legacyHost.isLoopbackAddress) {
+            val legacyIp = legacyHost.hostAddress?.let { NetworkUtils.normalizeRemoteIp(it) }
+            if (!legacyIp.isNullOrBlank() && NetworkUtils.isValidIpv4(legacyIp)) {
+                return legacyIp
+            }
+        }
+        // Fallback for Android dual-stack / Hotspot devices where mDNS resolves only fe80:: link-local IPv6
+        val txtIp = serviceInfo.attributes["ip"]
+            ?.decodeToString()
+            ?.let { NetworkUtils.normalizeRemoteIp(it) }
+            ?.takeIf { NetworkUtils.isValidIpv4(it) && it != "127.0.0.1" }
+        return txtIp
     }
 
     fun stopDiscovery() = synchronized(stateLock) {

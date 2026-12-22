@@ -643,6 +643,34 @@ object NetworkUtils {
         return true
     }
 
+    /**
+     * Normalizes remote socket addresses by stripping IPv6 zone/scope IDs (e.g. `%wlan0`)
+     * and unwrapping IPv4-mapped IPv6 addresses (`::ffff:192.168.1.5` -> `192.168.1.5`).
+     */
+    fun normalizeRemoteIp(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val withoutScope = trimmed.substringBefore('%')
+        val lower = withoutScope.lowercase(Locale.US)
+        if (lower.startsWith("::ffff:")) {
+            val mapped = withoutScope.substring(7)
+            if (isValidIpv4(mapped)) return mapped
+        }
+        return withoutScope
+    }
+
+    /**
+     * Returns true when [ip] is an IPv6 link-local address (`fe80::` - `febf::`),
+     * which cannot be dialed reliably across Android sockets without an interface scope ID.
+     */
+    fun isLinkLocalIpv6(ip: String): Boolean {
+        val lower = ip.trim().lowercase(Locale.US)
+        return lower.startsWith("fe8") ||
+            lower.startsWith("fe9") ||
+            lower.startsWith("fea") ||
+            lower.startsWith("feb")
+    }
+
     fun isWifiEnabled(context: Context): Boolean {
         return try {
             val wifiManager = context.applicationContext
